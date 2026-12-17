@@ -62,18 +62,35 @@ pub enum DownloadState {
     Cancelled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SortOrder {
+    Classification,
+    Size,
+    Name,
+}
+
+impl SortOrder {
+    fn next(self) -> Self {
+        match self {
+            Self::Classification => Self::Size,
+            Self::Size => Self::Name,
+            Self::Name => Self::Classification,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Scroll {
-    pub offset: u16,
+    pub offset: usize,
     pub height: u16,
 }
 
 impl Scroll {
     fn navigate(&mut self, key: KeyCode) {
-        let page = self.height.saturating_sub(1).max(1);
+        let page = self.height.saturating_sub(1).max(1) as usize;
         self.offset = match key {
             KeyCode::Home => 0,
-            KeyCode::End => u16::MAX,
+            KeyCode::End => usize::MAX,
             KeyCode::Up => self.offset.saturating_sub(1),
             KeyCode::Down => self.offset.saturating_add(1),
             KeyCode::PageUp => self.offset.saturating_sub(page),
@@ -108,10 +125,11 @@ pub struct App {
     pub visible: Vec<usize>,
     pub filter: String,
     pub searching: bool,
-    pub by_size: bool,
+    pub sort_order: SortOrder,
     pub free_space: Option<u64>,
     pub preview_scroll: Scroll,
     pub confirm_scroll: Scroll,
+    pub download_scroll: Scroll,
 
     // Confirm / download
     pub plan: Option<Plan>,
@@ -181,10 +199,11 @@ impl App {
             visible: Vec::new(),
             filter: String::new(),
             searching: false,
-            by_size: false,
+            sort_order: SortOrder::Classification,
             free_space: None,
             preview_scroll: Scroll::default(),
             confirm_scroll: Scroll::default(),
+            download_scroll: Scroll::default(),
             plan: None,
             progress: Vec::new(),
             download_state: None,
@@ -299,7 +318,7 @@ impl App {
                 self.rows = build_rows(&classification);
                 self.filter.clear();
                 self.searching = false;
-                self.by_size = false;
+                self.sort_order = SortOrder::Classification;
                 self.refresh_rows();
                 self.check_space();
                 self.preview_scroll.offset = 0;
@@ -317,6 +336,7 @@ impl App {
         let Some(plan) = self.plan.clone() else {
             return;
         };
+        self.download_scroll.offset = 0;
         self.progress = plan
             .entries
             .iter()
@@ -497,7 +517,7 @@ impl App {
         self.free_space = path
             .as_ref()
             .and_then(|p| p.ancestors().find(|dir| dir.is_dir()))
-            .and_then(|dir| fs2::available_space(dir).ok());
+            .and_then(|dir| fs4::available_space(dir).ok());
     }
 
     fn refresh_rows(&mut self) {
@@ -515,10 +535,11 @@ impl App {
             .visible
             .chunk_by_mut(|&a, &b| rows[a].section == rows[b].section)
         {
-            section.sort_by_key(|&i| {
-                let row = &rows[i];
-                (if self.by_size { row.size } else { 0 }, &row.label)
-            });
+            match self.sort_order {
+                SortOrder::Classification => {} // Filtering preserves the classifier's order.
+                SortOrder::Size => section.sort_by_key(|&i| (rows[i].size, &rows[i].label)),
+                SortOrder::Name => section.sort_by_key(|&i| &rows[i].label),
+            }
         }
         self.row_index = 0;
     }
@@ -537,7 +558,9 @@ impl App {
                 KeyCode::Backspace => {
                     self.filter.pop();
                 }
-                KeyCode::Char(c) => self.filter.push(c),
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.filter.push(c)
+                }
                 _ => return,
             }
             self.refresh_rows();
@@ -555,7 +578,7 @@ impl App {
             }
             KeyCode::Char('s') => {
                 let current = self.visible.get(self.row_index).copied();
-                self.by_size = !self.by_size;
+                self.sort_order = self.sort_order.next();
                 self.refresh_rows();
                 self.row_index = self
                     .visible
@@ -630,7 +653,7 @@ impl App {
                 self.screen = Screen::Input;
                 self.download_state = None;
             }
-            _ => {}
+            code => self.download_scroll.navigate(code),
         }
     }
 
@@ -969,6 +992,53 @@ mod tests {
             skipped: false,
         });
         assert!(!render(&mut app).contains("config-29"));
+    }
+
+    #[test]
+    fn download_scroll_reaches_last_file_and_returns_to_active_transfer() {
+        let mut app = populated_app();
+        press(&mut app, KeyCode::Enter);
+        app.screen = Screen::Download;
+        app.download_state = Some(DownloadState::Running);
+        app.progress = vec![FileProgress::default(); 31];
+        app.progress[30].status = "ダウンロード中".into();
+        let first = render(&mut app);
+        assert!(first.contains("config-29"));
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Down);
+        assert!(render(&mut app).contains("config-28"));
+        press(&mut app, KeyCode::PageUp);
+        assert!(!render(&mut app).contains("config-28"));
+        press(&mut app, KeyCode::Home);
+        assert_eq!(render(&mut app), first);
+    }
+
+    #[test]
+    fn sort_cycle_restores_gguf_first_and_keeps_focus() {
+        let mut app = App::new(Config::default());
+        let mut files = [file("m-Q4_K_M.gguf"), file("4bit/model.safetensors")];
+        files[0].size = 20;
+        app.on_fetched(Ok((
+            "org".into(),
+            "model".into(),
+            classify("org/model", &files),
+        )));
+        for order in [[0, 1], [1, 0], [1, 0], [0, 1]] {
+            assert_eq!(app.visible, order);
+            assert_eq!(app.visible[app.row_index], 0);
+            press(&mut app, KeyCode::Char('s'));
+        }
+    }
+
+    #[test]
+    fn filter_ignores_control_characters_but_keeps_global_exit() {
+        let mut app = populated_app();
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Char('Q'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.filter, "Q");
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.should_quit);
     }
 
     #[test]

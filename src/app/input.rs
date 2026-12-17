@@ -2,18 +2,42 @@ use super::{App, KeyCode, KeyEvent, KeyModifiers};
 use crate::config::{parse_repo_input, Config};
 use std::fs;
 use std::io::{self, Write};
+use std::path::Path;
 
 const LIMIT: usize = 20;
+
+fn parse_history(text: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        if let Ok((account, model)) = parse_repo_input(line) {
+            let repo = format!("{account}/{model}");
+            if !entries.contains(&repo) {
+                entries.push(repo);
+                if entries.len() == LIMIT {
+                    break;
+                }
+            }
+        }
+    }
+    entries
+}
+
+fn save_history(path: &Path, entries: &[String]) -> io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    // Use the same filesystem so persistence replaces the old history atomically.
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(entries.join("\n").as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
 
 impl App {
     pub(super) fn load_history(&mut self) {
         let path = Config::default_path().with_file_name("history.txt");
         if let Ok(text) = fs::read_to_string(path) {
-            self.history = text
-                .lines()
-                .filter_map(|line| parse_repo_input(line).ok().map(|(a, m)| format!("{a}/{m}")))
-                .take(LIMIT)
-                .collect();
+            self.history = parse_history(&text);
         }
     }
 
@@ -24,17 +48,7 @@ impl App {
         self.history.insert(0, repo);
         self.history.truncate(LIMIT);
         let path = Config::default_path().with_file_name("history.txt");
-        fs::create_dir_all(path.parent().unwrap())?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options
-            .open(path)?
-            .write_all(self.history.join("\n").as_bytes())
+        save_history(&path, &self.history)
     }
 
     pub fn history_matches(&self) -> impl Iterator<Item = &String> {
@@ -102,6 +116,44 @@ impl App {
         self.history_draft = None;
         if !self.loading {
             self.status.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_deduplicates_normalized_ids_before_limiting() {
+        let mut text = "invalid\norg/model\nhttps://huggingface.co/org/model?x=1\n".repeat(25);
+        for i in 0..25 {
+            text.push_str(&format!("other/model-{i}\n"));
+        }
+        let entries = parse_history(&text);
+        assert_eq!(entries.len(), LIMIT);
+        assert_eq!(entries[0], "org/model");
+        assert_eq!(entries[1], "other/model-0");
+        assert_eq!(entries.last().unwrap(), "other/model-18");
+    }
+
+    #[test]
+    fn history_replaces_file_without_overwriting_old_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.txt");
+        let old = dir.path().join("old");
+        fs::write(&path, "org/old").unwrap();
+        fs::hard_link(&path, &old).unwrap();
+        save_history(&path, &["org/new".into(), "org/old".into()]).unwrap();
+        assert_eq!(fs::read_to_string(&old).unwrap(), "org/old");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "org/new\norg/old");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
     }
 }

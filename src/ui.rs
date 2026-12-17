@@ -1,4 +1,4 @@
-use crate::app::{fmt_size, App, DownloadState, Screen, Scroll};
+use crate::app::{fmt_size, App, DownloadState, Screen, Scroll, SortOrder};
 use crate::plan::Plan;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -237,26 +237,40 @@ fn summary(
     rest
 }
 
+fn scroll_block<'a>(
+    mut block: Block<'a>,
+    area: Rect,
+    scroll: &mut Scroll,
+    count: usize,
+) -> Block<'a> {
+    scroll.height = block.inner(area).height;
+    let height = usize::from(scroll.height);
+    let max = count.saturating_sub(height);
+    scroll.offset = scroll.offset.min(max);
+    if max > 0 && height > 0 {
+        block = block.title_bottom(format!(
+            " {}–{} / {count} ",
+            scroll.offset + 1,
+            scroll.offset + height
+        ));
+    }
+    block
+}
+
 fn details_pane(frame: &mut Frame, area: Rect, title: &str, lines: Vec<Line>, scroll: &mut Scroll) {
-    let mut block = Block::default()
+    let block = Block::default()
         .borders(Borders::ALL)
         .title(format!(" {title} "));
     let inner = block.inner(area);
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    // Ratatui's unstable-rendered-line-info exposes line_count. On upgrades,
+    // verify wrapped paths still reach the last line with End.
     let count = text.line_count(inner.width);
-    scroll.height = inner.height;
-    let max = count.saturating_sub(inner.height as usize);
-    scroll.offset = (scroll.offset as usize).min(max) as u16;
-    if max > 0 {
-        block = block.title_bottom(format!(
-            " {}–{} / {} ",
-            scroll.offset as usize + 1,
-            scroll.offset as usize + inner.height as usize,
-            count
-        ));
-    }
+    // Paragraph accepts only a u16 vertical offset.
+    let count = count.min(u16::MAX as usize + usize::from(inner.height));
+    let block = scroll_block(block, area, scroll, count);
     frame.render_widget(block, area);
-    frame.render_widget(text.scroll((scroll.offset, 0)), inner);
+    frame.render_widget(text.scroll((scroll.offset as u16, 0)), inner);
 }
 
 fn draw_select(frame: &mut Frame, app: &mut App) {
@@ -307,10 +321,10 @@ fn draw_select(frame: &mut Frame, app: &mut App) {
     if rows.is_empty() {
         rows.push(Row::new(["該当なし"]));
     }
-    let sort = if app.by_size {
-        "サイズ順"
-    } else {
-        "名前順"
+    let sort = match app.sort_order {
+        SortOrder::Classification => "分類順",
+        SortOrder::Size => "サイズ順",
+        SortOrder::Name => "名前順",
     };
     let title = if app.searching || !app.filter.is_empty() {
         format!(
@@ -447,7 +461,7 @@ fn draw_confirm(frame: &mut Frame, app: &mut App) {
     );
 }
 
-fn draw_download(frame: &mut Frame, app: &App) {
+fn draw_download(frame: &mut Frame, app: &mut App) {
     let areas = chunks(frame);
     header(frame, areas[0], "ダウンロード");
     let body = Layout::default()
@@ -499,6 +513,12 @@ fn draw_download(frame: &mut Frame, app: &App) {
         .label(format!("{:.1}%", ratio * 100.0));
     frame.render_widget(gauge, body[0]);
 
+    let file_block = scroll_block(
+        Block::default().borders(Borders::ALL).title(" ファイル "),
+        body[1],
+        &mut app.download_scroll,
+        app.progress.len(),
+    );
     let mut items: Vec<ListItem> = Vec::new();
     if let Some(plan) = &app.plan {
         // Sort references only: download events still address the original indices.
@@ -511,7 +531,8 @@ fn draw_download(frame: &mut Frame, app: &App) {
         });
         for (entry, p) in files
             .into_iter()
-            .take(body[1].height.saturating_sub(2) as usize)
+            .skip(app.download_scroll.offset)
+            .take(app.download_scroll.height as usize)
         {
             let pct = if p.total > 0 {
                 p.downloaded as f64 / p.total as f64 * 100.0
@@ -548,10 +569,7 @@ fn draw_download(frame: &mut Frame, app: &App) {
             ])));
         }
     }
-    frame.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title(" ファイル ")),
-        body[1],
-    );
+    frame.render_widget(List::new(items).block(file_block), body[1]);
 
     let mut lines: Vec<Line> = Vec::new();
     match &app.download_state {
@@ -600,8 +618,8 @@ fn draw_download(frame: &mut Frame, app: &App) {
     );
 
     let help = match &app.download_state {
-        Some(DownloadState::Running) => "c / Esc キャンセル (.part保持)  Ctrl+C 終了",
-        _ => "r 再開・再実行  Enter・Esc 入力画面へ  Ctrl+C 終了",
+        Some(DownloadState::Running) => "c / Esc キャンセル (.part保持)  Ctrl+C 終了  ↑↓ 行移動  PgUp/PgDn ページ  Home/End 先頭・末尾",
+        _ => "r 再開・再実行  Enter・Esc 入力画面へ  Ctrl+C 終了  ↑↓ 行移動  PgUp/PgDn ページ  Home/End 先頭・末尾",
     };
     footer(frame, areas[2], app, help);
 }

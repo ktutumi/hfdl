@@ -24,11 +24,11 @@ fn print_help() {
          認証: HF_TOKEN 環境変数、または ~/.cache/huggingface/token\n\n\
          キー操作:\n\
          \x20 入力画面    ↑↓: 履歴 / Ctrl+U: クリア / Enter: 取得 / Tab: 項目移動 / F2: 設定 / Esc: 終了\n\
-         \x20 選択画面    ↑↓: 移動 / Space: 切替 / 検索キー: /  s: 並替 / Enter: 確認\n\
+         \x20 選択画面    ↑↓: 移動 / Space: 切替 / 検索キー: /  s: 分類順→サイズ順→名前順 / Enter: 確認\n\
          \x20 絞り込み    Enter: 確定 / Esc: 解除 / a・n: 表示中の量子化を選択・項目を解除\n\
-         \x20 選択・確認  PgUp/PgDn: 詳細のページ移動 / Home/End: 先頭・末尾へ\n\
+         \x20 選択・確認・DL  PgUp/PgDn: ページ移動 / Home/End: 先頭・末尾へ\n\
          \x20 確認画面    ↑↓: 行移動 / Enter: 開始 / Esc: 戻る\n\
-         \x20 DL画面      c・Esc: キャンセル / r: 再開\n\
+         \x20 DL画面      ↑↓: 行移動 / c・Esc: キャンセル / r: 再開\n\
          \x20 設定画面    ↑↓: 移動 / Space: ON・OFF / Ctrl+S: 保存 / Esc: 戻る",
         env!("CARGO_PKG_VERSION")
     );
