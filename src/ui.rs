@@ -1,8 +1,11 @@
-use crate::app::{fmt_size, App, DownloadState, Screen};
+use crate::app::{fmt_size, App, DownloadState, Screen, Scroll};
+use crate::plan::Plan;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, Borders, Gauge, List, ListItem, Paragraph, Row, Table, TableState, Wrap,
+};
 use ratatui::Frame;
 
 fn header(frame: &mut Frame, area: Rect, title: &str) {
@@ -27,11 +30,22 @@ fn footer(frame: &mut Frame, area: Rect, app: &App, help: &str) {
             Style::default().fg(Color::Yellow),
         )));
     }
-    lines.push(Line::from(Span::styled(
-        help.to_string(),
-        Style::default().fg(Color::DarkGray),
-    )));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
+    // Wrap between shortcuts, never in the middle of a double-width glyph
+    // at the terminal's bottom-right corner.
+    let mut line = Line::default().style(Style::default().fg(Color::DarkGray));
+    for shortcut in help.split("  ") {
+        let span = Span::raw(shortcut);
+        if line.width() > 0 && line.width() + 2 + span.width() > area.width as usize {
+            lines.push(line);
+            line = Line::default().style(Style::default().fg(Color::DarkGray));
+        }
+        if line.width() > 0 {
+            line.push_span("  ");
+        }
+        line.push_span(span);
+    }
+    lines.push(line);
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn chunks(frame: &Frame) -> Vec<Rect> {
@@ -46,7 +60,7 @@ fn chunks(frame: &Frame) -> Vec<Rect> {
         .to_vec()
 }
 
-pub fn draw(frame: &mut Frame, app: &App) {
+pub fn draw(frame: &mut Frame, app: &mut App) {
     match app.screen {
         Screen::Input => draw_input(frame, app),
         Screen::Select => draw_select(frame, app),
@@ -86,18 +100,35 @@ fn not_created_marker(dir: &str) -> &'static str {
 fn draw_input(frame: &mut Frame, app: &App) {
     let areas = chunks(frame);
     header(frame, areas[0], "リポジトリ入力");
+    let parsed = crate::config::parse_repo_input(&app.repo_input).ok();
+    let (account, model) = parsed
+        .as_ref()
+        .map_or(("account", "model"), |(a, m)| (a.as_str(), m.as_str()));
     let dest_preview =
         crate::config::base_path_for(&app.current_base_dir()).join(crate::config::resolve_pattern(
             &app.current_pattern(),
-            "account",
-            "model",
+            account,
+            model,
             Some("Q4_K_M"),
             "main",
         ));
-    let lines = vec![
-        Line::raw(""),
-        field("リポジトリ", &app.repo_input, app.input_focus == 0),
-        Line::raw("  例: unsloth/Qwen3-8B-GGUF / https://huggingface.co/unsloth/Qwen3-8B-GGUF"),
+    let mut repo = field("リポジトリ", "", app.input_focus == 0);
+    let (prefix, suffix) = app.repo_input.split_at(app.cursor);
+    let width = (areas[1].width as usize).saturating_sub(2 + repo.width());
+    let mut start = prefix.len();
+    let mut used = 0;
+    for (i, c) in prefix.char_indices().rev() {
+        used += Span::raw(c.to_string()).width();
+        if used > width {
+            break;
+        }
+        start = i;
+    }
+    repo.spans.insert(1, Span::raw(prefix[start..].to_string()));
+    repo.push_span(suffix.to_string());
+    let mut lines = vec![
+        repo,
+        Line::raw("  例: unsloth/Qwen3-8B-GGUF または HF のURL"),
         Line::raw(""),
         field(
             "ベースディレクトリ (←/→)",
@@ -122,6 +153,15 @@ fn draw_input(frame: &mut Frame, app: &App) {
         Line::raw(""),
         Line::raw(if app.loading { "取得中..." } else { "" }),
     ];
+    if app.input_focus == 0 && !app.history.is_empty() {
+        lines.push(Line::styled(
+            "最近のリポジトリ (↑↓ 履歴・入力で絞り込み)",
+            Style::default().fg(Color::Cyan),
+        ));
+        for repo in app.history_matches().take(4) {
+            lines.push(Line::raw(format!("  {repo}")));
+        }
+    }
     frame.render_widget(
         Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" hfdl v0.1 ")),
         areas[1],
@@ -130,74 +170,179 @@ fn draw_input(frame: &mut Frame, app: &App) {
         frame,
         areas[2],
         app,
-        "Enter: ファイル一覧を取得 / Tab: 項目移動 / F2: 設定 / Esc: 終了 / Ctrl+C: 終了",
+        "Enter 取得  ↑↓ 履歴  Ctrl+U クリア  Tab 項目移動  F2 設定  Esc 終了",
     );
 }
 
-fn draw_select(frame: &mut Frame, app: &App) {
+// Keep the summary outside both scrolling regions. Repeat the full paths in
+// the details when a single line cannot show all destinations.
+fn summary(
+    frame: &mut Frame,
+    area: Rect,
+    plan: Option<&Plan>,
+    free_space: Option<u64>,
+    details: &mut Vec<Line<'static>>,
+) -> Rect {
+    let [top, rest] = Layout::vertical([Constraint::Length(2), Constraint::Min(3)]).areas(area);
+    let free = free_space.map(fmt_size).unwrap_or_else(|| "不明".into());
+    let Some(plan) = plan else {
+        frame.render_widget(
+            Line::raw(format!(" 量子化を選択してください  空き {free}")),
+            top,
+        );
+        return rest;
+    };
+    let bytes = plan.total_size();
+    let low = free_space.is_some_and(|n| bytes > n);
+    let mut total = Line::default();
+    if low {
+        total.push_span(Span::styled(
+            " ! 容量不足の可能性",
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    total.push_span(Span::styled(
+        format!(" 合計 {}  空き {free}", fmt_size(bytes)),
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+    let count = format!("  {} ファイル", plan.entries.len());
+    if total.width() + Span::raw(&count).width() <= top.width as usize {
+        total.push_span(count);
+    }
+    let mut dest = Line::raw(format!(
+        " 保存先: {}",
+        plan.dest_dirs
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    if dest.width() > top.width as usize {
+        for dir in &plan.dest_dirs {
+            details.push(Line::raw(format!("保存先: {}", dir.display())));
+        }
+        if let Some(first) = plan.dest_dirs.first() {
+            dest = Line::raw(format!(
+                " 保存先 ({}件・詳細は下記): …{}{}",
+                plan.dest_dirs.len(),
+                std::path::MAIN_SEPARATOR,
+                first
+                    .file_name()
+                    .unwrap_or(first.as_os_str())
+                    .to_string_lossy()
+            ));
+        }
+    }
+    frame.render_widget(Paragraph::new(vec![total, dest]), top);
+    rest
+}
+
+fn details_pane(frame: &mut Frame, area: Rect, title: &str, lines: Vec<Line>, scroll: &mut Scroll) {
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" {title} "));
+    let inner = block.inner(area);
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let count = text.line_count(inner.width);
+    scroll.height = inner.height;
+    let max = count.saturating_sub(inner.height as usize);
+    scroll.offset = (scroll.offset as usize).min(max) as u16;
+    if max > 0 {
+        block = block.title_bottom(format!(
+            " {}–{} / {} ",
+            scroll.offset as usize + 1,
+            scroll.offset as usize + inner.height as usize,
+            count
+        ));
+    }
+    frame.render_widget(block, area);
+    frame.render_widget(text.scroll((scroll.offset, 0)), inner);
+}
+
+fn draw_select(frame: &mut Frame, app: &mut App) {
     let areas = chunks(frame);
     header(
         frame,
         areas[0],
         &format!("量子化の選択  {}/{}", app.account, app.model),
     );
+    let plan = app.preview_plan();
+    let mut lines = Vec::new();
+    let content = summary(frame, areas[1], plan.as_ref(), app.free_space, &mut lines);
+    let narrow = content.width < 96;
     let body = Layout::default()
-        .direction(Direction::Horizontal)
+        .direction(if narrow {
+            Direction::Vertical
+        } else {
+            Direction::Horizontal
+        })
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(areas[1]);
-
-    let mut items: Vec<ListItem> = Vec::new();
-    let mut last_section = "";
-    for row in &app.rows {
-        if row.section != last_section {
-            items.push(ListItem::new(Line::from(Span::styled(
-                format!("── {} ──", row.section),
-                Style::default().fg(Color::DarkGray),
-            ))));
-            last_section = row.section;
+        .split(content);
+    let mut rows = Vec::new();
+    let mut selected = None;
+    let mut section = "";
+    for (pos, &index) in app.visible.iter().enumerate() {
+        let row = &app.rows[index];
+        if row.section != section {
+            section = row.section;
+            rows.push(
+                Row::new(vec![
+                    Line::raw(section),
+                    Line::raw("件数").right_aligned(),
+                    Line::raw("サイズ").right_aligned(),
+                ])
+                .style(Style::default().fg(Color::Cyan)),
+            );
+        }
+        if pos == app.row_index {
+            selected = Some(rows.len());
         }
         let check = if row.checked { "[x]" } else { "[ ]" };
-        items.push(ListItem::new(Line::from(vec![
-            Span::raw(format!("{check} {}", row.label)),
-            Span::styled(
-                format!("  {}", row.detail),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ])));
+        rows.push(Row::new(vec![
+            Line::raw(format!("{check} {}", row.label)),
+            Line::raw(row.files.to_string()).right_aligned(),
+            Line::raw(fmt_size(row.size)).right_aligned(),
+        ]));
     }
-    // Map row_index to list index accounting for section headers.
-    let mut list_index = 0usize;
-    let mut last_section = "";
-    for (i, row) in app.rows.iter().enumerate() {
-        if row.section != last_section {
-            list_index += 1;
-            last_section = row.section;
-        }
-        if i == app.row_index {
-            break;
-        }
-        list_index += 1;
+    if rows.is_empty() {
+        rows.push(Row::new(["該当なし"]));
     }
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" 選択 (Spaceで切替) "),
+    let sort = if app.by_size {
+        "サイズ順"
+    } else {
+        "名前順"
+    };
+    let title = if app.searching || !app.filter.is_empty() {
+        format!(
+            " {sort} /{}{} ",
+            app.filter,
+            if app.searching { "▌" } else { "" }
         )
-        .highlight_style(
-            Style::default()
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("> ");
-    let mut state = ListState::default();
-    if !app.rows.is_empty() {
-        state.select(Some(list_index));
-    }
-    frame.render_stateful_widget(list, body[0], &mut state);
+    } else {
+        format!(" 選択・{sort} ")
+    };
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Min(8),
+            Constraint::Length(5),
+            Constraint::Length(12),
+        ],
+    )
+    .block(Block::default().borders(Borders::ALL).title(title))
+    .row_highlight_style(
+        Style::default()
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("> ");
+    frame.render_stateful_widget(
+        table,
+        body[0],
+        &mut TableState::default().with_selected(selected),
+    );
 
-    // Right pane: auto-added files and totals for the current selection.
-    let mut lines: Vec<Line> = Vec::new();
+    // Right pane: auto-added files for the current selection.
     if let Some(classification) = &app.classification {
         lines.push(Line::from(Span::styled(
             "自動で追加されるファイル",
@@ -217,7 +362,7 @@ fn draw_select(frame: &mut Frame, app: &App) {
                 fmt_size(f.size)
             )));
         }
-        if let Some(plan) = app.preview_plan() {
+        if let Some(plan) = plan {
             for e in &plan.entries {
                 if e.category.contains("mmproj") || e.category == "MTP" || e.category == "DFlash" {
                     lines.push(Line::raw(format!(
@@ -234,56 +379,38 @@ fn draw_select(frame: &mut Frame, app: &App) {
                     Style::default().fg(Color::Yellow),
                 )));
             }
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "合計: {} ファイル / {}",
-                    plan.entries.len(),
-                    fmt_size(plan.total_size())
-                ),
-                Style::default().add_modifier(Modifier::BOLD),
-            )));
-            for dir in &plan.dest_dirs {
-                lines.push(Line::raw(format!("保存先: {}", dir.display())));
-            }
-        } else {
-            lines.push(Line::raw(""));
-            lines.push(Line::raw("量子化を選択してください"));
         }
     }
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title(" プレビュー "))
-            .wrap(Wrap { trim: false }),
-        body[1],
-    );
+    details_pane(frame, body[1], "プレビュー", lines, &mut app.preview_scroll);
     footer(
         frame,
         areas[2],
         app,
-        "↑/↓: 移動 / Space: 選択切替 / a: 全量子化を選択 / n: 全解除 / Enter: 確認へ / Esc: 戻る",
+        if app.searching {
+            "検索  Enter 確定  Esc 解除"
+        } else if narrow {
+            "↑↓ 移動  Space 切替  / 検索  s 並替  Enter 確認  Esc 解除・戻る  PgUp/PgDn 詳細"
+        } else {
+            "↑↓ 移動  Space 切替  / 検索  s 並替  a 全量子化  n 解除  Enter 確認  Esc 解除・戻る  PgUp/PgDn・Home/End 詳細"
+        },
     );
 }
 
-fn draw_confirm(frame: &mut Frame, app: &App) {
+fn draw_confirm(frame: &mut Frame, app: &mut App) {
     let areas = chunks(frame);
     header(frame, areas[0], "ダウンロード確認");
-    let mut lines: Vec<Line> = Vec::new();
+    let mut lines = Vec::new();
+    let content = summary(
+        frame,
+        areas[1],
+        app.plan.as_ref(),
+        app.free_space,
+        &mut lines,
+    );
     if let Some(plan) = &app.plan {
         lines.push(Line::raw(format!(
             "リポジトリ: {}/{} (main)",
             app.account, app.model
-        )));
-        for dir in &plan.dest_dirs {
-            lines.push(Line::raw(format!("保存先: {}", dir.display())));
-        }
-        lines.push(Line::from(Span::styled(
-            format!(
-                "合計: {} ファイル / {}",
-                plan.entries.len(),
-                fmt_size(plan.total_size())
-            ),
-            Style::default().add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::raw(format!(
             "メモリ制限: {} / ハッシュ検証: {}",
@@ -311,17 +438,12 @@ fn draw_confirm(frame: &mut Frame, app: &App) {
             )));
         }
     }
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(Block::default().borders(Borders::ALL).title(" 確認 "))
-            .wrap(Wrap { trim: false }),
-        areas[1],
-    );
+    details_pane(frame, content, "確認", lines, &mut app.confirm_scroll);
     footer(
         frame,
         areas[2],
         app,
-        "Enter: ダウンロード開始 / Esc: 選択へ戻る",
+        "Enter 開始  Esc 選択へ戻る  ↑↓ 行移動  PgUp/PgDn ページ移動  Home/End 先頭・末尾",
     );
 }
 
@@ -379,12 +501,31 @@ fn draw_download(frame: &mut Frame, app: &App) {
 
     let mut items: Vec<ListItem> = Vec::new();
     if let Some(plan) = &app.plan {
-        for (entry, p) in plan.entries.iter().zip(&app.progress) {
+        // Sort references only: download events still address the original indices.
+        let mut files: Vec<_> = plan.entries.iter().zip(&app.progress).collect();
+        files.sort_by_key(|(_, p)| match p.status.as_str() {
+            "ダウンロード中" if !p.done => 0,
+            "検証中" if !p.done => 1,
+            _ if !p.done => 2,
+            _ => 3,
+        });
+        for (entry, p) in files
+            .into_iter()
+            .take(body[1].height.saturating_sub(2) as usize)
+        {
             let pct = if p.total > 0 {
                 p.downloaded as f64 / p.total as f64 * 100.0
             } else {
                 100.0
             };
+            if body[1].width < 96 {
+                items.push(ListItem::new(format!(
+                    "{pct:5.1}% [{}] {}",
+                    p.status,
+                    entry.source.basename()
+                )));
+                continue;
+            }
             let bar_width = 20usize;
             let filled = ((pct / 100.0) * bar_width as f64) as usize;
             let bar = format!(
@@ -459,8 +600,8 @@ fn draw_download(frame: &mut Frame, app: &App) {
     );
 
     let help = match &app.download_state {
-        Some(DownloadState::Running) => "c / Esc: キャンセル (.part保持) / Ctrl+C: 終了",
-        _ => "r: 再開・再実行 / Enter・Esc: 入力画面へ / Ctrl+C: 終了",
+        Some(DownloadState::Running) => "c / Esc キャンセル (.part保持)  Ctrl+C 終了",
+        _ => "r 再開・再実行  Enter・Esc 入力画面へ  Ctrl+C 終了",
     };
     footer(frame, areas[2], app, help);
 }
@@ -563,8 +704,12 @@ fn draw_settings(frame: &mut Frame, app: &App) {
             crate::config::Config::default_path().display()
         )),
     ];
+    let focused = [0u16, 2, 3, 5, 7, 8, 10, 11, 14][app.settings_focus];
+    let offset = (focused + 1).saturating_sub(areas[1].height.saturating_sub(2));
     frame.render_widget(
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" 設定 ")),
+        Paragraph::new(lines)
+            .scroll((offset, 0))
+            .block(Block::default().borders(Borders::ALL).title(" 設定 ")),
         areas[1],
     );
     footer(frame, areas[2], app, "↑/↓: 移動 / Ctrl+S: 保存 / Esc: 戻る");

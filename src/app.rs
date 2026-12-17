@@ -1,3 +1,4 @@
+mod input;
 use crate::classify::{classify, is_default_on_optional, Classification, RepoFile};
 use crate::config::{parse_repo_input, predicted_parallelism, Config};
 use crate::download::{run_download, DownloadEvent};
@@ -34,7 +35,8 @@ pub enum RowKind {
 #[derive(Debug, Clone)]
 pub struct SelectRow {
     pub label: String,
-    pub detail: String,
+    pub size: u64,
+    pub files: usize,
     pub kind: RowKind,
     pub checked: bool,
     pub section: &'static str,
@@ -60,6 +62,27 @@ pub enum DownloadState {
     Cancelled,
 }
 
+#[derive(Default)]
+pub struct Scroll {
+    pub offset: u16,
+    pub height: u16,
+}
+
+impl Scroll {
+    fn navigate(&mut self, key: KeyCode) {
+        let page = self.height.saturating_sub(1).max(1);
+        self.offset = match key {
+            KeyCode::Home => 0,
+            KeyCode::End => u16::MAX,
+            KeyCode::Up => self.offset.saturating_sub(1),
+            KeyCode::Down => self.offset.saturating_add(1),
+            KeyCode::PageUp => self.offset.saturating_sub(page),
+            KeyCode::PageDown => self.offset.saturating_add(page),
+            _ => self.offset,
+        };
+    }
+}
+
 pub struct App {
     pub config: Config,
     pub screen: Screen,
@@ -68,6 +91,9 @@ pub struct App {
 
     // Input screen
     pub repo_input: String,
+    pub cursor: usize,
+    pub history: Vec<String>,
+    history_draft: Option<(String, usize)>,
     pub input_focus: usize, // 0 = repo, 1 = base dir, 2 = pattern
     pub base_dir_index: usize,
     pub pattern_index: usize,
@@ -79,6 +105,13 @@ pub struct App {
     pub classification: Option<Classification>,
     pub rows: Vec<SelectRow>,
     pub row_index: usize,
+    pub visible: Vec<usize>,
+    pub filter: String,
+    pub searching: bool,
+    pub by_size: bool,
+    pub free_space: Option<u64>,
+    pub preview_scroll: Scroll,
+    pub confirm_scroll: Scroll,
 
     // Confirm / download
     pub plan: Option<Plan>,
@@ -133,6 +166,9 @@ impl App {
             should_quit: false,
             status: String::new(),
             repo_input: String::new(),
+            cursor: 0,
+            history: Vec::new(),
+            history_draft: None,
             input_focus: 0,
             base_dir_index,
             pattern_index,
@@ -142,6 +178,13 @@ impl App {
             classification: None,
             rows: Vec::new(),
             row_index: 0,
+            visible: Vec::new(),
+            filter: String::new(),
+            searching: false,
+            by_size: false,
+            free_space: None,
+            preview_scroll: Scroll::default(),
+            confirm_scroll: Scroll::default(),
             plan: None,
             progress: Vec::new(),
             download_state: None,
@@ -254,7 +297,12 @@ impl App {
                 self.account = account;
                 self.model = model;
                 self.rows = build_rows(&classification);
-                self.row_index = 0;
+                self.filter.clear();
+                self.searching = false;
+                self.by_size = false;
+                self.refresh_rows();
+                self.check_space();
+                self.preview_scroll.offset = 0;
                 self.classification = Some(classification);
                 self.status = String::new();
                 self.screen = Screen::Select;
@@ -437,41 +485,108 @@ impl App {
                 let n = self.config.patterns.len().max(1);
                 self.pattern_index = (self.pattern_index + 1) % n;
             }
-            KeyCode::Backspace if self.input_focus == 0 => {
-                self.repo_input.pop();
-            }
-            KeyCode::Char(c) if self.input_focus == 0 => {
-                if !key.modifiers.contains(KeyModifiers::CONTROL) {
-                    self.repo_input.push(c);
-                }
-            }
+            _ if self.input_focus == 0 => self.edit_repo(key),
             _ => {}
         }
     }
 
+    fn check_space(&mut self) {
+        // The selected base may not exist until the download starts.
+        let base = crate::config::base_path_for(&self.current_base_dir());
+        let path = std::path::absolute(base).ok();
+        self.free_space = path
+            .as_ref()
+            .and_then(|p| p.ancestors().find(|dir| dir.is_dir()))
+            .and_then(|dir| fs2::available_space(dir).ok());
+    }
+
+    fn refresh_rows(&mut self) {
+        // Keep the plan's group order independent of the visible sort order.
+        let query = self.filter.to_lowercase();
+        self.visible = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.label.to_lowercase().contains(&query))
+            .map(|(i, _)| i)
+            .collect();
+        let rows = &self.rows;
+        for section in self
+            .visible
+            .chunk_by_mut(|&a, &b| rows[a].section == rows[b].section)
+        {
+            section.sort_by_key(|&i| {
+                let row = &rows[i];
+                (if self.by_size { row.size } else { 0 }, &row.label)
+            });
+        }
+        self.row_index = 0;
+    }
+
     fn key_select(&mut self, key: KeyEvent) {
+        if self.searching {
+            match key.code {
+                KeyCode::Esc => {
+                    self.filter.clear();
+                    self.searching = false;
+                }
+                KeyCode::Enter => {
+                    self.searching = false;
+                    return;
+                }
+                KeyCode::Backspace => {
+                    self.filter.pop();
+                }
+                KeyCode::Char(c) => self.filter.push(c),
+                _ => return,
+            }
+            self.refresh_rows();
+            return;
+        }
+        if matches!(key.code, KeyCode::Char(' ' | 'a' | 'n')) {
+            self.preview_scroll.offset = 0;
+            self.status.clear();
+        }
         match key.code {
+            KeyCode::Char('/') => self.searching = true,
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.refresh_rows();
+            }
+            KeyCode::Char('s') => {
+                let current = self.visible.get(self.row_index).copied();
+                self.by_size = !self.by_size;
+                self.refresh_rows();
+                self.row_index = self
+                    .visible
+                    .iter()
+                    .position(|&i| Some(i) == current)
+                    .unwrap_or(0);
+            }
             KeyCode::Esc => self.screen = Screen::Input,
             KeyCode::Up => self.row_index = self.row_index.saturating_sub(1),
             KeyCode::Down => {
-                if self.row_index + 1 < self.rows.len() {
+                if self.row_index + 1 < self.visible.len() {
                     self.row_index += 1;
                 }
             }
             KeyCode::Char(' ') => {
-                if let Some(row) = self.rows.get_mut(self.row_index) {
+                if let Some(&i) = self.visible.get(self.row_index) {
+                    let row = &mut self.rows[i];
                     row.checked = !row.checked;
                 }
             }
             KeyCode::Char('a') => {
-                for row in &mut self.rows {
+                for &i in &self.visible {
+                    let row = &mut self.rows[i];
                     if matches!(row.kind, RowKind::Group(_)) {
                         row.checked = true;
                     }
                 }
             }
             KeyCode::Char('n') => {
-                for row in &mut self.rows {
+                for &i in &self.visible {
+                    let row = &mut self.rows[i];
                     row.checked = false;
                 }
             }
@@ -480,11 +595,13 @@ impl App {
                     self.status = "量子化を1つ以上選択してください".to_string();
                 } else {
                     self.plan = self.preview_plan();
+                    self.check_space();
                     self.status = String::new();
+                    self.confirm_scroll.offset = 0;
                     self.screen = Screen::Confirm;
                 }
             }
-            _ => {}
+            code => self.preview_scroll.navigate(code),
         }
     }
 
@@ -492,7 +609,7 @@ impl App {
         match key.code {
             KeyCode::Esc => self.screen = Screen::Select,
             KeyCode::Enter => self.start_download(),
-            _ => {}
+            code => self.confirm_scroll.navigate(code),
         }
     }
 
@@ -679,11 +796,8 @@ fn build_rows(classification: &Classification) -> Vec<SelectRow> {
     for (i, group) in classification.groups.iter().enumerate() {
         rows.push(SelectRow {
             label: format!("{} [{}]", group.label, group.kind.label()),
-            detail: format!(
-                "{} ファイル / {}",
-                group.files.len(),
-                fmt_size(group.total_size())
-            ),
+            size: group.total_size(),
+            files: group.files.len(),
             kind: RowKind::Group(i),
             // Preselect when there is a single group (official repo).
             checked: classification.groups.len() == 1,
@@ -693,7 +807,8 @@ fn build_rows(classification: &Classification) -> Vec<SelectRow> {
     for file in &classification.other {
         rows.push(SelectRow {
             label: file.path.clone(),
-            detail: fmt_size(file.size),
+            size: file.size,
+            files: 1,
             kind: RowKind::Optional(file.clone()),
             // README / LICENSE start checked; still toggleable.
             checked: is_default_on_optional(&file.path),
@@ -703,7 +818,8 @@ fn build_rows(classification: &Classification) -> Vec<SelectRow> {
     for file in &classification.unclassified {
         rows.push(SelectRow {
             label: file.path.clone(),
-            detail: fmt_size(file.size),
+            size: file.size,
+            files: 1,
             kind: RowKind::Optional(file.clone()),
             checked: is_default_on_optional(&file.path),
             section: "未分類 (任意)",
@@ -717,10 +833,11 @@ pub async fn run<B: ratatui::backend::Backend>(
     config: Config,
 ) -> anyhow::Result<()> {
     let mut app = App::new(config);
+    app.load_history();
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
     loop {
-        terminal.draw(|frame| crate::ui::draw(frame, &app))?;
+        terminal.draw(|frame| crate::ui::draw(frame, &mut app))?;
         if app.should_quit {
             break;
         }
@@ -734,7 +851,12 @@ pub async fn run<B: ratatui::backend::Backend>(
             }
             Some(ev) = app.rx.recv() => {
                 match ev {
-                    AppEvent::Fetched(r) => app.on_fetched(r),
+                    AppEvent::Fetched(r) => {
+                        app.on_fetched(r);
+                        if app.screen == Screen::Select && app.remember_repo().is_err() {
+                            app.status = "入力履歴を保存できませんでした".into();
+                        }
+                    }
                     AppEvent::Download(d) => app.on_download_event(d),
                 }
             }
@@ -754,6 +876,164 @@ mod tests {
             size: 1,
             sha256: None,
         }
+    }
+
+    fn populated_app() -> App {
+        let mut app = App::new(Config {
+            base_dirs: vec!["models".into()],
+            default_base_dir: "models".into(),
+            ..Config::default()
+        });
+        let mut data = classify("org/model", &[file("model-Q4_K_M.gguf")]);
+        data.always = (0..30)
+            .map(|i| file(&format!("config-{i:02}.json")))
+            .collect();
+        app.on_fetched(Ok(("org".into(), "model".into(), data)));
+        app
+    }
+
+    fn render(app: &mut App) -> String {
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(80, 16)).unwrap();
+        term.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let screen = term
+            .backend()
+            .buffer()
+            .content
+            .chunks(80)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        println!("{screen}");
+        screen
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn tui_preview_keeps_summary_and_scrolls_independently() {
+        let mut app = populated_app();
+        let first = render(&mut app);
+        assert!(first.contains("31 B") && first.contains("models") && first.contains("config-00"));
+        press(&mut app, KeyCode::PageDown);
+        assert!(!render(&mut app).contains("config-00"));
+        press(&mut app, KeyCode::End);
+        let last = render(&mut app);
+        assert!(last.contains("31 B") && last.contains("models") && last.contains("config-29"));
+        assert_eq!(app.row_index, 0);
+        press(&mut app, KeyCode::Home);
+        assert_eq!(render(&mut app), first);
+    }
+
+    #[test]
+    fn tui_confirm_reaches_last_wrapped_path_and_resets() {
+        let mut app = populated_app();
+        app.classification.as_mut().unwrap().always[29].path =
+            format!("{}/last.json", "長".repeat(90));
+        press(&mut app, KeyCode::Enter);
+        let first = render(&mut app);
+        press(&mut app, KeyCode::Down);
+        assert_ne!(render(&mut app), first);
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::PageDown);
+        assert!(render(&mut app).contains("last.json"));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(render(&mut app), first);
+    }
+
+    #[test]
+    fn tui_active_transfer_appears_before_waiting_files() {
+        let mut app = populated_app();
+        press(&mut app, KeyCode::Enter);
+        app.screen = Screen::Download;
+        app.download_state = Some(DownloadState::Running);
+        app.progress = vec![
+            FileProgress {
+                total: 10,
+                status: "待機中".into(),
+                ..Default::default()
+            };
+            31
+        ];
+        app.on_download_event(DownloadEvent::FileProgress {
+            index: 30,
+            downloaded: 3,
+            total: 10,
+            status: "ダウンロード中".into(),
+        });
+        assert!(render(&mut app).contains("config-29"));
+        app.on_download_event(DownloadEvent::FileDone {
+            index: 30,
+            skipped: false,
+        });
+        assert!(!render(&mut app).contains("config-29"));
+    }
+
+    #[test]
+    fn filter_and_sort_preserve_checked_rows_and_plan_order() {
+        let mut app = App::new(Config::default());
+        let mut files = [file("m-Q4_K_M.gguf"), file("m-Q8_0.gguf")];
+        files[0].size = 20;
+        app.on_fetched(Ok((
+            "org".into(),
+            "model".into(),
+            classify("org/model", &files),
+        )));
+        for c in "/q8".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.selected_groups(), vec![1]);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.visible, vec![1, 0]);
+        for c in "/none".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.selected_groups(), vec![1]);
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.selected_groups(), vec![0, 1]);
+    }
+
+    #[test]
+    fn repository_edit_and_filtered_history_restore_draft() {
+        let mut app = App::new(Config::default());
+        app.history = vec!["other/name".into(), "org/model".into()];
+        for c in "mo全del".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        for k in [
+            KeyCode::Home,
+            KeyCode::Right,
+            KeyCode::Right,
+            KeyCode::Delete,
+            KeyCode::End,
+            KeyCode::Up,
+        ] {
+            press(&mut app, k);
+        }
+        assert_eq!(app.repo_input, "org/model");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.repo_input, "model");
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(app.repo_input.is_empty());
+    }
+
+    #[test]
+    fn disk_warning_only_when_total_exceeds_available() {
+        let mut app = populated_app();
+        app.free_space = Some(30);
+        assert!(render(&mut app).replace(' ', "").contains("容量不足"));
+        app.free_space = Some(31);
+        assert!(!render(&mut app).replace(' ', "").contains("容量不足"));
+        app.free_space = None;
+        assert!(render(&mut app).replace(' ', "").contains("不明"));
     }
 
     #[test]
