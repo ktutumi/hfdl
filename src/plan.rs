@@ -1,7 +1,7 @@
 //! Download plan construction: destination resolution including the
 //! multi-quant separation rule from spec v1.
 
-use crate::classify::{select_mmproj, select_mtp, Classification, RepoFile};
+use crate::classify::{select_mmproj, select_sidecar, Classification, RepoFile};
 use crate::config::{base_path_for, resolve_pattern};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -122,8 +122,10 @@ pub fn build_plan(
         .map(|&gi| classification.groups[gi].label.clone())
         .collect();
     let mmproj = select_mmproj(&classification.mmproj, &labels);
-    let (mtp, mtp_notices) = select_mtp(&classification.mtp, &labels);
+    let (mtp, mtp_notices) = select_sidecar(&classification.mtp, &labels, "MTP");
     plan.notices.extend(mtp_notices);
+    let (dflash, dflash_notices) = select_sidecar(&classification.dflash, &labels, "DFlash");
+    plan.notices.extend(dflash_notices);
 
     let mut distinct_dirs: Vec<PathBuf> = Vec::new();
     for d in &dirs {
@@ -149,6 +151,7 @@ pub fn build_plan(
         )
         .chain(mmproj.iter().map(|f| (f, "マルチモーダル(mmproj)")))
         .chain(mtp.iter().map(|f| (f, "MTP")))
+        .chain(dflash.iter().map(|f| (f, "DFlash")))
         .collect();
     for dir in &distinct_dirs {
         for (file, category) in &auto {
@@ -307,5 +310,67 @@ mod tests {
         );
         assert_eq!(plan.notices.len(), 1);
         assert!(plan.entries.iter().any(|e| e.category == "MTP"));
+    }
+
+    #[test]
+    fn dflash_auto_added_like_mtp() {
+        let files = vec![
+            f("m-Q4_K_M.gguf", 10),
+            f("m-Q8_0.gguf", 20),
+            f("MTP/dflash-m-Q4_K_M.gguf", 3),
+            f("MTP/dflash-m-Q8_0.gguf", 6),
+            f("config.json", 1),
+        ];
+        let c = classify("a/m-GGUF", &files);
+        // Groups sorted by label: Q4_K_M, Q8_0. Per-quant folders via
+        // {quant} so each auto-added file lands in every quant dir.
+        let plan = build_plan(
+            "/tmp/models",
+            "{account}/{model}/{quant}",
+            "a",
+            "m-GGUF",
+            "main",
+            &c,
+            &[0, 1],
+            &[],
+        );
+        assert!(plan.notices.is_empty(), "both precisions match exactly");
+        let dflash: Vec<&PlanEntry> = plan
+            .entries
+            .iter()
+            .filter(|e| e.category == "DFlash")
+            .collect();
+        assert_eq!(
+            dflash.len(),
+            4,
+            "2 picked dflash files copied into both quant dirs, like MTP"
+        );
+        let dests: Vec<String> = dflash
+            .iter()
+            .map(|e| e.dest.display().to_string())
+            .collect();
+        assert!(dests.contains(&"/tmp/models/a/m-GGUF/Q4_K_M/MTP/dflash-m-Q4_K_M.gguf".to_string()));
+        assert!(dests.contains(&"/tmp/models/a/m-GGUF/Q8_0/MTP/dflash-m-Q8_0.gguf".to_string()));
+
+        // Non-matching precision only: included with a DFlash notice.
+        let files = vec![
+            f("m-Q4_K_M.gguf", 10),
+            f("MTP/dflash-m-Q8_0.gguf", 6),
+            f("config.json", 1),
+        ];
+        let c = classify("a/m-GGUF", &files);
+        let plan = build_plan(
+            "/tmp/models",
+            "{account}/{model}",
+            "a",
+            "m-GGUF",
+            "main",
+            &c,
+            &[0],
+            &[],
+        );
+        assert_eq!(plan.notices.len(), 1);
+        assert!(plan.notices[0].starts_with("DFlash: Q4_K_M"));
+        assert!(plan.entries.iter().any(|e| e.category == "DFlash"));
     }
 }

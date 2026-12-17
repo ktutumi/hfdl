@@ -219,7 +219,7 @@ fn draw_select(frame: &mut Frame, app: &App) {
         }
         if let Some(plan) = app.preview_plan() {
             for e in &plan.entries {
-                if e.category.contains("mmproj") || e.category == "MTP" {
+                if e.category.contains("mmproj") || e.category == "MTP" || e.category == "DFlash" {
                     lines.push(Line::raw(format!(
                         "  [{}] {} ({})",
                         e.category,

@@ -73,6 +73,8 @@ pub struct Classification {
     pub mmproj: Vec<RepoFile>,
     /// MTP sidecar candidates.
     pub mtp: Vec<RepoFile>,
+    /// DFlash draft model candidates (speculative-decoding sidecars).
+    pub dflash: Vec<RepoFile>,
     /// imatrix etc. - optional, default off.
     pub other: Vec<RepoFile>,
     /// Anything unrecognized - optional, default off, shown individually.
@@ -169,7 +171,7 @@ pub fn gguf_quant_tag(filename: &str) -> Option<String> {
 }
 
 /// Approximate bits-per-weight of a quantization label, for picking the
-/// closest mmproj / MTP precision.
+/// closest mmproj / sidecar (MTP, DFlash) precision.
 pub fn quant_bits(label: &str) -> Option<f32> {
     let u = label.to_ascii_uppercase();
     let u = u.strip_prefix("UD-").unwrap_or(&u);
@@ -331,12 +333,16 @@ pub fn classify(repo_id: &str, files: &[RepoFile]) -> Classification {
             continue;
         }
         // DFlash draft models (e.g. unsloth's MTP/dflash-*.gguf) are
-        // speculative-decoding sidecars, not body quantizations. Keep
-        // them optional (default off) instead of letting them form a
-        // spurious quant group or merge into the body group of the
-        // same tag.
-        if lower.starts_with("dflash-") && lower.ends_with(".gguf") {
-            out.other.push(f.clone());
+        // speculative-decoding sidecars, not body quantizations. They
+        // get their own adjunct category (auto-added like MTP, per the
+        // 2026-12-17 decision) instead of forming a spurious quant
+        // group or merging into the body group of the same tag.
+        if (lower.starts_with("dflash-")
+            || lower.starts_with("dflash_")
+            || lower.contains("-dflash-"))
+            && lower.ends_with(".gguf")
+        {
+            out.dflash.push(f.clone());
             continue;
         }
 
@@ -466,11 +472,14 @@ pub fn select_mmproj(candidates: &[RepoFile], selected_labels: &[String]) -> Vec
     picked
 }
 
-/// Pick MTP sidecar(s) matching the selected quants. If only a
-/// non-matching precision exists, include the closest one with a notice.
-pub fn select_mtp(
+/// Pick speculative-decoding sidecar(s) (MTP / DFlash) matching the
+/// selected quants. If only a non-matching precision exists, include
+/// the closest one with a notice. `name` labels the notices
+/// (e.g. "MTP", "DFlash").
+pub fn select_sidecar(
     candidates: &[RepoFile],
     selected_labels: &[String],
+    name: &str,
 ) -> (Vec<RepoFile>, Vec<String>) {
     let mut picked: Vec<RepoFile> = Vec::new();
     let mut notices = Vec::new();
@@ -513,7 +522,7 @@ pub fn select_mtp(
                 picked.push(best.clone());
             }
             notices.push(format!(
-                "MTP: {label} に対応する精度がないため {} を含めます",
+                "{name}: {label} に対応する精度がないため {} を含めます",
                 best.basename()
             ));
         }
@@ -592,12 +601,40 @@ mod tests {
         assert_eq!(picked[0].path, "mmproj-F16.gguf");
 
         let mtp = vec![f("mtp-model-Q8_0.gguf", 6)];
-        let (picked, notices) = select_mtp(&mtp, &["Q4_K_M".to_string()]);
+        let (picked, notices) = select_sidecar(&mtp, &["Q4_K_M".to_string()], "MTP");
         assert_eq!(picked.len(), 1);
         assert_eq!(notices.len(), 1, "non-matching MTP gets a notice");
-        let (picked, notices) = select_mtp(&mtp, &["Q8_0".to_string()]);
+        let (picked, notices) = select_sidecar(&mtp, &["Q8_0".to_string()], "MTP");
         assert_eq!(picked.len(), 1);
         assert!(notices.is_empty());
+    }
+
+    #[test]
+    fn dflash_classification_and_selection() {
+        let files = vec![
+            f("m-Q4_K_M.gguf", 100),
+            f("MTP/dflash-m-Q4_K_M.gguf", 3),
+            f("MTP/dflash-m-Q8_0.gguf", 6),
+        ];
+        let c = classify("a/m-GGUF", &files);
+        let labels: Vec<&str> = c.groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(labels, vec!["Q4_K_M"], "dflash forms no body group");
+        assert_eq!(c.groups[0].files.len(), 1, "dflash does not join the body");
+        assert_eq!(c.dflash.len(), 2);
+        assert!(c.other.is_empty(), "dflash is not optional/other");
+        assert!(c.unclassified.is_empty());
+
+        // Matching precision: picked silently.
+        let (picked, notices) = select_sidecar(&c.dflash, &["Q4_K_M".to_string()], "DFlash");
+        assert_eq!(picked[0].path, "MTP/dflash-m-Q4_K_M.gguf");
+        assert!(notices.is_empty());
+
+        // Only a non-matching precision: closest one, with a DFlash notice.
+        let only_q8 = vec![f("MTP/dflash-m-Q8_0.gguf", 6)];
+        let (picked, notices) = select_sidecar(&only_q8, &["Q4_K_M".to_string()], "DFlash");
+        assert_eq!(picked.len(), 1);
+        assert_eq!(notices.len(), 1, "non-matching DFlash gets a notice");
+        assert!(notices[0].starts_with("DFlash: Q4_K_M"));
     }
 
     #[test]
@@ -682,11 +719,22 @@ mod tests {
         );
         assert_eq!(c.groups[0].files.len(), 2);
         assert_eq!(c.mtp.len(), 2);
-        assert_eq!(c.other.len(), 3, "dflash x2 + engram are optional");
+        assert_eq!(c.dflash.len(), 2, "dflash is its own adjunct category");
+        assert_eq!(c.other.len(), 1, "only the engram file is optional");
 
         // UD-Q4_K_M body picks the Q4_K MTP sidecar, not Q6_K.
-        let (picked, _) = select_mtp(&c.mtp, &["UD-Q4_K_M".to_string()]);
+        let (picked, _) = select_sidecar(&c.mtp, &["UD-Q4_K_M".to_string()], "MTP");
         assert_eq!(picked[0].path, "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf");
+
+        // DFlash is auto-selected like MTP: exact precision per body quant.
+        let (picked, notices) = select_sidecar(&c.dflash, &["UD-Q4_K_M".to_string()], "DFlash");
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].path, "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf");
+        assert!(notices.is_empty());
+        let (picked, notices) = select_sidecar(&c.dflash, &["Q8_0".to_string()], "DFlash");
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].path, "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf");
+        assert!(notices.is_empty());
     }
 
     #[test]
