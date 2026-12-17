@@ -238,14 +238,12 @@ mod tests {
         assert!(plan.dest_dirs[0].ends_with("2.92bpw"));
         assert!(plan.dest_dirs[1].ends_with("4.0bpw"));
         // config/tokenizer copied into each quant dir; folder prefix stripped.
-        let dests: Vec<String> = plan
-            .entries
-            .iter()
-            .map(|e| e.dest.display().to_string())
-            .collect();
-        assert!(dests.contains(&"/tmp/models/a/m-EXL3/2.92bpw/model.safetensors".to_string()));
-        assert!(dests.contains(&"/tmp/models/a/m-EXL3/2.92bpw/config.json".to_string()));
-        assert!(dests.contains(&"/tmp/models/a/m-EXL3/4.0bpw/config.json".to_string()));
+        let dests: Vec<PathBuf> = plan.entries.iter().map(|e| e.dest.clone()).collect();
+        assert!(dests.contains(&PathBuf::from(
+            "/tmp/models/a/m-EXL3/2.92bpw/model.safetensors"
+        )));
+        assert!(dests.contains(&PathBuf::from("/tmp/models/a/m-EXL3/2.92bpw/config.json")));
+        assert!(dests.contains(&PathBuf::from("/tmp/models/a/m-EXL3/4.0bpw/config.json")));
     }
 
     #[test]
@@ -345,12 +343,13 @@ mod tests {
             4,
             "2 picked dflash files copied into both quant dirs, like MTP"
         );
-        let dests: Vec<String> = dflash
-            .iter()
-            .map(|e| e.dest.display().to_string())
-            .collect();
-        assert!(dests.contains(&"/tmp/models/a/m-GGUF/Q4_K_M/MTP/dflash-m-Q4_K_M.gguf".to_string()));
-        assert!(dests.contains(&"/tmp/models/a/m-GGUF/Q8_0/MTP/dflash-m-Q8_0.gguf".to_string()));
+        let dests: Vec<PathBuf> = dflash.iter().map(|e| e.dest.clone()).collect();
+        assert!(dests.contains(&PathBuf::from(
+            "/tmp/models/a/m-GGUF/Q4_K_M/MTP/dflash-m-Q4_K_M.gguf"
+        )));
+        assert!(dests.contains(&PathBuf::from(
+            "/tmp/models/a/m-GGUF/Q8_0/MTP/dflash-m-Q8_0.gguf"
+        )));
 
         // Non-matching precision only: included with a DFlash notice.
         let files = vec![
