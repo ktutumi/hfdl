@@ -99,7 +99,13 @@ const GGUF_TAGS: &[&str] = &[
     "UD-IQ4_XS",
     "UD-IQ4_NL",
     "UD-IQ3_XXS",
+    "UD-IQ3_XS",
+    "UD-IQ3_M",
+    "UD-IQ3_S",
     "UD-IQ2_XXS",
+    "UD-IQ2_XS",
+    "UD-IQ2_M",
+    "UD-IQ2_S",
     "UD-IQ1_S",
     "UD-IQ1_M",
     "IQ4_XS",
@@ -118,10 +124,12 @@ const GGUF_TAGS: &[&str] = &[
     "Q6_K",
     "Q5_K_M",
     "Q5_K_S",
+    "Q5_K",
     "Q5_1",
     "Q5_0",
     "Q4_K_M",
     "Q4_K_S",
+    "Q4_K",
     "Q4_1",
     "Q4_0",
     "Q3_K_L",
@@ -320,6 +328,15 @@ pub fn classify(repo_id: &str, files: &[RepoFile]) -> Classification {
             && lower.ends_with(".gguf")
         {
             out.mtp.push(f.clone());
+            continue;
+        }
+        // DFlash draft models (e.g. unsloth's MTP/dflash-*.gguf) are
+        // speculative-decoding sidecars, not body quantizations. Keep
+        // them optional (default off) instead of letting them form a
+        // spurious quant group or merge into the body group of the
+        // same tag.
+        if lower.starts_with("dflash-") && lower.ends_with(".gguf") {
+            out.other.push(f.clone());
             continue;
         }
 
@@ -626,6 +643,50 @@ mod tests {
         assert_eq!(c.groups.len(), 1);
         assert_eq!(c.groups[0].kind, GroupKind::Mlx);
         assert_eq!(c.groups[0].label, "MLX-4bit");
+    }
+
+    #[test]
+    fn qwen4_35b_a3b_real_filenames() {
+        // Filenames as published in ggml-org/Qwen4-35B-A3B-GGUF and
+        // unsloth/Qwen4-35B-A3B-GGUF (checked 2026-12-17).
+        assert_eq!(
+            gguf_quant_tag("Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf").as_deref(),
+            Some("Q4_K")
+        );
+        assert_eq!(
+            gguf_quant_tag("Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf").as_deref(),
+            Some("UD-IQ2_S")
+        );
+        assert_eq!(
+            gguf_quant_tag("mtp-Qwen4-35B-A3B-Q5_K.gguf").as_deref(),
+            Some("Q5_K")
+        );
+
+        let files = vec![
+            f("Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", 100),
+            f("Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", 50),
+            f("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", 60),
+            f("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", 30),
+            f("MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf", 4),
+            f("MTP/mtp-Qwen4-35B-A3B-Q6_K.gguf", 5),
+            f("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", 1),
+            f("MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf", 1),
+            f("engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file", 50),
+        ];
+        let c = classify("unsloth/Qwen4-35B-A3B-GGUF", &files);
+        let labels: Vec<&str> = c.groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["Q8_0", "UD-Q4_K_M"],
+            "dflash must not form or join a body group"
+        );
+        assert_eq!(c.groups[0].files.len(), 2);
+        assert_eq!(c.mtp.len(), 2);
+        assert_eq!(c.other.len(), 3, "dflash x2 + engram are optional");
+
+        // UD-Q4_K_M body picks the Q4_K MTP sidecar, not Q6_K.
+        let (picked, _) = select_mtp(&c.mtp, &["UD-Q4_K_M".to_string()]);
+        assert_eq!(picked[0].path, "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf");
     }
 
     #[test]

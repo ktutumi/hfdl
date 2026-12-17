@@ -9,6 +9,9 @@ Hugging Face の `hf download` をより便利にする Rust 製 TUI ツール�
 - **量子化の複数選択**: GGUF の量子化タグ（`Q4_K_M`、`UD-Q4_K_M`、`IQ4_XS` など）、
   safetensors のフォルダ（EXL3 の bpw フォルダ等）、MLX（4bit/8bit/bf16）を自動で
   グループ化し、チェックボックスで複数選択できます
+- **保存先ベースディレクトリ**: 複数登録してダウンロードごとに切り替え可能
+  （デフォルトは `~/models`）。未作成のパスも登録でき、選択時に「未作成」と
+  表示され、ダウンロード開始時に作成されます
 - **保存先パターン**: `{account}/{model}`、`{account}--{model}`、
   `{account}/{model}/{quant}` などのパターンを登録して使い分けられます。
   量子化を複数選んでパターンに `{quant}` がない場合、safetensors 系は
@@ -36,7 +39,9 @@ Rust ツールチェーン（stable）が必要です。macOS / Linux / Windows 
 ## 使い方
 
 1. リポジトリ入力画面で `account/model` か Hugging Face の URL を入力し、
-   保存先パターンを選んで Enter
+   Tab で項目を移動してベースディレクトリと保存先パターンを選び、Enter
+   （ベースディレクトリの切替はその回のダウンロードだけに効き、
+   保存済みデフォルトは変わりません）
 2. 量子化選択画面で Space で量子化を選び、Enter
    （自動追加されるファイルと合計サイズが右側にプレビューされます）
 3. 確認画面で保存先とファイル一覧を確認し、Enter で開始
@@ -49,7 +54,7 @@ Rust ツールチェーン（stable）が必要です。macOS / Linux / Windows 
 |---|---|---|
 | 入力 | Enter | ファイル一覧を取得 |
 | 入力 | Tab | 項目移動 |
-| 入力 | ←/→ | 保存先パターンの切替 |
+| 入力 | ←/→ | ベースディレクトリ / 保存先パターンの切替（フォーカス中の項目） |
 | 入力 | F2 | 設定画面 |
 | 入力 | Esc / Ctrl+C | 終了 |
 | 選択 | ↑/↓ | 移動 |
@@ -61,8 +66,9 @@ Rust ツールチェーン（stable）が必要です。macOS / Linux / Windows 
 | DL | r | 再開・再実行 |
 | 設定 | ↑/↓ | 移動 |
 | 設定 | Space | ON/OFF 切替 |
-| 設定 | ←/→ | パターン選択 |
-| 設定 | d | 選択中パターンを削除 |
+| 設定 | ←/→ | デフォルトベースディレクトリ / パターン等の選択 |
+| 設定 | Enter | ベースディレクトリ / パターンを追加（追加行） |
+| 設定 | d | 選択中ベースディレクトリ / パターンを削除（削除行） |
 | 設定 | Ctrl+S | 設定を保存 |
 | 設定 | Esc | 戻る |
 
@@ -71,7 +77,8 @@ Rust ツールチェーン（stable）が必要です。macOS / Linux / Windows 
 `~/.config/hfdl/config.toml`（TUI の設定画面からも編集できます）:
 
 ```toml
-base_dir = "~/models"
+base_dirs = ["~/models", "/data/models"]
+default_base_dir = "~/models"
 patterns = ["{account}/{model}", "{account}--{model}", "{account}/{model}/{quant}"]
 default_pattern = "{account}/{model}"
 verify_hash = true
@@ -80,6 +87,9 @@ verify_hash = true
 limit_enabled = true
 limit_mb = 512
 ```
+
+旧形式の `base_dir = "~/models"` も読み込めます（唯一の登録先かつ
+デフォルトとして扱われ、保存時に新形式へ移行します）。
 
 パターンの変数: `{account}` `{model}` `{repo}`（`account--model`）
 `{quant}` `{revision}`（v0.1 では常に `main`）。

@@ -68,7 +68,8 @@ pub struct App {
 
     // Input screen
     pub repo_input: String,
-    pub input_focus: usize, // 0 = repo, 1 = pattern
+    pub input_focus: usize, // 0 = repo, 1 = base dir, 2 = pattern
+    pub base_dir_index: usize,
     pub pattern_index: usize,
     pub loading: bool,
 
@@ -90,6 +91,8 @@ pub struct App {
 
     // Settings
     pub settings_focus: usize,
+    pub new_base_dir: String,
+    pub delete_base_dir_index: usize,
     pub new_pattern: String,
     pub delete_pattern_index: usize,
     settings_return: Screen,
@@ -114,7 +117,10 @@ pub fn fmt_size(bytes: u64) -> String {
 }
 
 impl App {
-    pub fn new(config: Config) -> App {
+    pub fn new(mut config: Config) -> App {
+        config.normalize_base_dirs();
+        // Per-download selection starts at the saved default.
+        let base_dir_index = config.default_base_dir_index();
         let pattern_index = config
             .patterns
             .iter()
@@ -128,6 +134,7 @@ impl App {
             status: String::new(),
             repo_input: String::new(),
             input_focus: 0,
+            base_dir_index,
             pattern_index,
             loading: false,
             account: String::new(),
@@ -143,12 +150,22 @@ impl App {
             log: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             settings_focus: 0,
+            new_base_dir: String::new(),
+            delete_base_dir_index: 0,
             new_pattern: String::new(),
             delete_pattern_index: 0,
             settings_return: Screen::Input,
             tx,
             rx,
         }
+    }
+
+    pub fn current_base_dir(&self) -> String {
+        self.config
+            .base_dirs
+            .get(self.base_dir_index)
+            .cloned()
+            .unwrap_or_else(|| self.config.default_base_dir.clone())
     }
 
     pub fn current_pattern(&self) -> String {
@@ -189,7 +206,7 @@ impl App {
             return None;
         }
         Some(build_plan(
-            &self.config,
+            &self.current_base_dir(),
             &self.current_pattern(),
             &self.account,
             &self.model,
@@ -395,15 +412,28 @@ impl App {
                 self.settings_return = Screen::Input;
                 self.screen = Screen::Settings;
             }
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.input_focus = 1 - self.input_focus;
+            KeyCode::Tab => {
+                self.input_focus = (self.input_focus + 1) % 3;
+            }
+            KeyCode::BackTab => {
+                self.input_focus = (self.input_focus + 2) % 3;
             }
             KeyCode::Enter => self.start_fetch(),
-            KeyCode::Left if self.input_focus == 1 => {
+            KeyCode::Left | KeyCode::Right if self.input_focus == 1 => {
+                // Switch the base dir for this download only; the saved
+                // default is untouched.
+                let n = self.config.base_dirs.len().max(1);
+                self.base_dir_index = if key.code == KeyCode::Right {
+                    (self.base_dir_index + 1) % n
+                } else {
+                    (self.base_dir_index + n - 1) % n
+                };
+            }
+            KeyCode::Left if self.input_focus == 2 => {
                 let n = self.config.patterns.len().max(1);
                 self.pattern_index = (self.pattern_index + n - 1) % n;
             }
-            KeyCode::Right if self.input_focus == 1 => {
+            KeyCode::Right if self.input_focus == 2 => {
                 let n = self.config.patterns.len().max(1);
                 self.pattern_index = (self.pattern_index + 1) % n;
             }
@@ -488,20 +518,26 @@ impl App {
     }
 
     fn key_settings(&mut self, key: KeyEvent) {
-        // Rows: 0 base_dir, 1 default pattern, 2 new pattern,
-        //       3 delete pattern, 4 memory enabled, 5 limit MB, 6 verify hash
+        // Rows: 0 default base dir, 1 new base dir, 2 delete base dir,
+        //       3 default pattern, 4 new pattern, 5 delete pattern,
+        //       6 memory enabled, 7 limit MB, 8 verify hash
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
             match self.config.save_to(&Config::default_path()) {
                 Ok(()) => self.status = "設定を保存しました".to_string(),
                 Err(e) => self.status = e,
             }
             // Keep the input screen pattern in sync with the default.
+            // The base dir selection is per-download, so it is only clamped
+            // here (e.g. after deleting the selected entry).
             self.pattern_index = self
                 .config
                 .patterns
                 .iter()
                 .position(|p| p == &self.config.default_pattern)
                 .unwrap_or(0);
+            if self.base_dir_index >= self.config.base_dirs.len() {
+                self.base_dir_index = self.config.default_base_dir_index();
+            }
             return;
         }
         match key.code {
@@ -511,38 +547,58 @@ impl App {
             }
             KeyCode::Up => self.settings_focus = self.settings_focus.saturating_sub(1),
             KeyCode::Down | KeyCode::Tab => {
-                self.settings_focus = (self.settings_focus + 1).min(6);
+                self.settings_focus = (self.settings_focus + 1).min(8);
             }
             KeyCode::BackTab => self.settings_focus = self.settings_focus.saturating_sub(1),
             KeyCode::Left | KeyCode::Right => {
                 let dir: i32 = if key.code == KeyCode::Right { 1 } else { -1 };
+                let cycle = |cur: usize, n: usize| -> usize {
+                    let n = n.max(1) as i32;
+                    (((cur as i32 + dir) % n + n) % n) as usize
+                };
                 match self.settings_focus {
-                    1 => {
-                        let n = self.config.patterns.len().max(1) as i32;
+                    0 => {
+                        let next = cycle(
+                            self.config.default_base_dir_index(),
+                            self.config.base_dirs.len(),
+                        );
+                        self.config.set_default_base_dir(next);
+                    }
+                    2 => {
+                        self.delete_base_dir_index =
+                            cycle(self.delete_base_dir_index, self.config.base_dirs.len());
+                    }
+                    3 => {
                         let cur = self
                             .config
                             .patterns
                             .iter()
                             .position(|p| p == &self.config.default_pattern)
-                            .unwrap_or(0) as i32;
-                        let next = ((cur + dir) % n + n) % n;
-                        self.config.default_pattern = self.config.patterns[next as usize].clone();
+                            .unwrap_or(0);
+                        let next = cycle(cur, self.config.patterns.len());
+                        self.config.default_pattern = self.config.patterns[next].clone();
                     }
-                    3 => {
-                        let n = self.config.patterns.len().max(1) as i32;
-                        let next = ((self.delete_pattern_index as i32 + dir) % n + n) % n;
-                        self.delete_pattern_index = next as usize;
+                    5 => {
+                        self.delete_pattern_index =
+                            cycle(self.delete_pattern_index, self.config.patterns.len());
                     }
                     _ => {}
                 }
             }
             KeyCode::Char(' ') => match self.settings_focus {
-                4 => self.config.memory.limit_enabled = !self.config.memory.limit_enabled,
-                6 => self.config.verify_hash = !self.config.verify_hash,
+                6 => self.config.memory.limit_enabled = !self.config.memory.limit_enabled,
+                8 => self.config.verify_hash = !self.config.verify_hash,
                 _ => {}
             },
-            KeyCode::Enter => {
-                if self.settings_focus == 2 {
+            KeyCode::Enter => match self.settings_focus {
+                1 => match self.config.add_base_dir(&self.new_base_dir.clone()) {
+                    Ok(()) => {
+                        self.new_base_dir.clear();
+                        self.status = "ベースディレクトリを追加しました (Ctrl+Sで保存)".to_string();
+                    }
+                    Err(e) => self.status = e,
+                },
+                4 => {
                     let p = self.new_pattern.trim().to_string();
                     if !p.is_empty() && !self.config.patterns.contains(&p) {
                         self.config.patterns.push(p);
@@ -550,9 +606,29 @@ impl App {
                         self.status = "パターンを追加しました (Ctrl+Sで保存)".to_string();
                     }
                 }
-            }
-            KeyCode::Delete | KeyCode::Char('d') if self.settings_focus == 3 => {
-                if self.config.patterns.len() > 1 {
+                _ => {}
+            },
+            KeyCode::Delete | KeyCode::Char('d') if matches!(self.settings_focus, 2 | 5) => {
+                if self.settings_focus == 2 {
+                    match self.config.remove_base_dir(self.delete_base_dir_index) {
+                        Ok(removed) => {
+                            // Keep the per-download selection pointing at the
+                            // same entry where possible.
+                            if self.delete_base_dir_index < self.base_dir_index {
+                                self.base_dir_index -= 1;
+                            } else if self.delete_base_dir_index == self.base_dir_index {
+                                self.base_dir_index = self.config.default_base_dir_index();
+                            }
+                            self.delete_base_dir_index = self
+                                .delete_base_dir_index
+                                .min(self.config.base_dirs.len() - 1);
+                            self.status = format!(
+                                "ベースディレクトリ {removed} を削除しました (Ctrl+Sで保存)"
+                            );
+                        }
+                        Err(e) => self.status = e,
+                    }
+                } else if self.config.patterns.len() > 1 {
                     let removed = self.config.patterns.remove(self.delete_pattern_index);
                     if self.config.default_pattern == removed {
                         self.config.default_pattern = self.config.patterns[0].clone();
@@ -564,21 +640,21 @@ impl App {
                 }
             }
             KeyCode::Backspace => match self.settings_focus {
-                0 => {
-                    self.config.base_dir.pop();
+                1 => {
+                    self.new_base_dir.pop();
                 }
-                2 => {
+                4 => {
                     self.new_pattern.pop();
                 }
-                5 => {
+                7 => {
                     self.config.memory.limit_mb /= 10;
                 }
                 _ => {}
             },
             KeyCode::Char(c) => match self.settings_focus {
-                0 => self.config.base_dir.push(c),
-                2 => self.new_pattern.push(c),
-                5 => {
+                1 => self.new_base_dir.push(c),
+                4 => self.new_pattern.push(c),
+                7 => {
                     if let Some(d) = c.to_digit(10) {
                         self.config.memory.limit_mb =
                             (self.config.memory.limit_mb * 10 + d as u64).min(1_000_000);

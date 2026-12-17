@@ -44,10 +44,24 @@ Hugging Face の `hf download` をより便利にする Rust 製 TUI ツール�
 ## 保存先パターン
 
 ```toml
-base_dir = "~/models"
+base_dirs = ["~/models", "/data/models"]
+default_base_dir = "~/models"
 patterns = ["{account}/{model}", "{account}--{model}", "{account}/{model}/{quant}"]
 default_pattern = "{account}/{model}"
 ```
+
+### 拡張（2026-12-17）: ベースディレクトリの複数登録
+
+- ベースディレクトリを複数登録し、入力画面でダウンロードごとに切り替えられる。
+  デフォルトは `~/models`。入力画面での切替はその回だけに効き、
+  保存済みデフォルト（`default_base_dir`）は変わらない。次回起動時は
+  デフォルトから始まる
+- 設定画面で登録の追加・削除・デフォルト指定ができる。重複登録不可、
+  最後の1件は削除不可、デフォルトを削除したら残りの先頭がデフォルトになる
+- 未作成のパスも登録できる。選択時に「未作成」と表示し、確認画面でも
+  警告したうえで、ダウンロード開始時に作成する
+- 旧形式の `base_dir = "..."` は後方互換で読み込み、唯一の登録先かつ
+  デフォルトとして扱う。保存時は新形式のみを書く
 
 - 変数: `{account}` `{model}` `{repo}` `{quant}` `{revision}`
   （`{revision}` は v0.1 では常に `main`）

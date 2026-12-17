@@ -75,28 +75,50 @@ fn field(label: &str, value: &str, focused: bool) -> Line<'static> {
     ])
 }
 
+fn not_created_marker(dir: &str) -> &'static str {
+    if crate::config::base_path_for(dir).exists() {
+        ""
+    } else {
+        " (未作成)"
+    }
+}
+
 fn draw_input(frame: &mut Frame, app: &App) {
     let areas = chunks(frame);
     header(frame, areas[0], "リポジトリ入力");
-    let dest_preview = app.config.base_path().join(crate::config::resolve_pattern(
-        &app.current_pattern(),
-        "account",
-        "model",
-        Some("Q4_K_M"),
-        "main",
-    ));
+    let dest_preview =
+        crate::config::base_path_for(&app.current_base_dir()).join(crate::config::resolve_pattern(
+            &app.current_pattern(),
+            "account",
+            "model",
+            Some("Q4_K_M"),
+            "main",
+        ));
     let lines = vec![
         Line::raw(""),
         field("リポジトリ", &app.repo_input, app.input_focus == 0),
         Line::raw("  例: unsloth/Qwen3-8B-GGUF / https://huggingface.co/unsloth/Qwen3-8B-GGUF"),
         Line::raw(""),
         field(
-            "保存先パターン (←/→)",
-            &app.current_pattern(),
+            "ベースディレクトリ (←/→)",
+            &format!(
+                "{}{}{}",
+                app.current_base_dir(),
+                if app.current_base_dir() == app.config.default_base_dir {
+                    " (デフォルト)"
+                } else {
+                    ""
+                },
+                not_created_marker(&app.current_base_dir())
+            ),
             app.input_focus == 1,
         ),
+        field(
+            "保存先パターン (←/→)",
+            &app.current_pattern(),
+            app.input_focus == 2,
+        ),
         Line::raw(format!("  保存先の例: {}", dest_preview.display())),
-        Line::raw(format!("  ベース: {}", app.config.base_dir)),
         Line::raw(""),
         Line::raw(if app.loading { "取得中..." } else { "" }),
     ];
@@ -447,24 +469,59 @@ fn draw_settings(frame: &mut Frame, app: &App) {
     let areas = chunks(frame);
     header(frame, areas[0], "設定");
     let (files, chunks_n, conn) = app.predicted();
-    let default_pattern = app.config.default_pattern.clone();
-    let delete_target = app
+    let delete_base_target = app
+        .config
+        .base_dirs
+        .get(app.delete_base_dir_index)
+        .cloned()
+        .unwrap_or_default();
+    let delete_pattern_target = app
         .config
         .patterns
         .get(app.delete_pattern_index)
         .cloned()
         .unwrap_or_default();
+    let registered_base_dirs = app
+        .config
+        .base_dirs
+        .iter()
+        .map(|d| {
+            format!(
+                "{}{}{}",
+                d,
+                if d == &app.config.default_base_dir {
+                    " (デフォルト)"
+                } else {
+                    ""
+                },
+                not_created_marker(d)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" , ");
     let onoff = |b: bool| if b { "ON" } else { "OFF" };
     let lines = vec![
         field(
-            "ベースディレクトリ",
-            &app.config.base_dir,
+            "デフォルトベースディレクトリ (←/→)",
+            &app.config.default_base_dir,
             app.settings_focus == 0,
         ),
+        Line::raw(format!("  登録ベースディレクトリ: {registered_base_dirs}")),
+        field(
+            "ベースディレクトリ追加 (Enterで追加)",
+            &app.new_base_dir,
+            app.settings_focus == 1,
+        ),
+        field(
+            "ベースディレクトリ削除 (←/→で選択, dで削除)",
+            &delete_base_target,
+            app.settings_focus == 2,
+        ),
+        Line::raw(""),
         field(
             "デフォルトパターン (←/→)",
-            &default_pattern,
-            app.settings_focus == 1,
+            &app.config.default_pattern,
+            app.settings_focus == 3,
         ),
         Line::raw(format!(
             "  登録パターン: {}",
@@ -473,23 +530,23 @@ fn draw_settings(frame: &mut Frame, app: &App) {
         field(
             "パターン追加 (Enterで追加)",
             &app.new_pattern,
-            app.settings_focus == 2,
+            app.settings_focus == 4,
         ),
         field(
             "パターン削除 (←/→で選択, dで削除)",
-            &delete_target,
-            app.settings_focus == 3,
+            &delete_pattern_target,
+            app.settings_focus == 5,
         ),
         Line::raw(""),
         field(
             "メモリ制限 (Space)",
             onoff(app.config.memory.limit_enabled),
-            app.settings_focus == 4,
+            app.settings_focus == 6,
         ),
         field(
             "メモリ上限 MB",
             &app.config.memory.limit_mb.to_string(),
-            app.settings_focus == 5,
+            app.settings_focus == 7,
         ),
         Line::raw(format!(
             "  予測並列数: ファイル最大{files} × チャンク{chunks_n} (接続最大{conn})"
@@ -498,7 +555,7 @@ fn draw_settings(frame: &mut Frame, app: &App) {
         field(
             "SHA-256検証 (Space)",
             onoff(app.config.verify_hash),
-            app.settings_focus == 6,
+            app.settings_focus == 8,
         ),
         Line::raw(""),
         Line::raw(format!(

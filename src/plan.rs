@@ -2,7 +2,7 @@
 //! multi-quant separation rule from spec v1.
 
 use crate::classify::{select_mmproj, select_mtp, Classification, RepoFile};
-use crate::config::{resolve_pattern, Config};
+use crate::config::{base_path_for, resolve_pattern};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -33,7 +33,7 @@ impl Plan {
 /// group => append a per-quant subfolder for that group so shards do not
 /// mix. GGUF single files may coexist in one directory.
 pub fn group_dest_dirs(
-    config: &Config,
+    base_dir: &str,
     pattern: &str,
     account: &str,
     model: &str,
@@ -41,7 +41,7 @@ pub fn group_dest_dirs(
     classification: &Classification,
     selected_groups: &[usize],
 ) -> Vec<PathBuf> {
-    let base = config.base_path();
+    let base = base_path_for(base_dir);
     let pattern_has_quant = pattern.contains("{quant}");
     selected_groups
         .iter()
@@ -76,7 +76,7 @@ fn relative_dest(file: &RepoFile, root_folder: Option<&str>) -> PathBuf {
 /// Build the full download plan for the current selection.
 /// `selected_optional` holds individually checked other/unclassified files.
 pub fn build_plan(
-    config: &Config,
+    base_dir: &str,
     pattern: &str,
     account: &str,
     model: &str,
@@ -87,7 +87,7 @@ pub fn build_plan(
 ) -> Plan {
     let mut plan = Plan::default();
     let dirs = group_dest_dirs(
-        config,
+        base_dir,
         pattern,
         account,
         model,
@@ -133,9 +133,7 @@ pub fn build_plan(
     }
     if distinct_dirs.is_empty() {
         distinct_dirs.push(
-            config
-                .base_path()
-                .join(resolve_pattern(pattern, account, model, None, revision)),
+            base_path_for(base_dir).join(resolve_pattern(pattern, account, model, None, revision)),
         );
     }
 
@@ -187,13 +185,6 @@ mod tests {
         }
     }
 
-    fn config() -> Config {
-        Config {
-            base_dir: "/tmp/models".to_string(),
-            ..Config::default()
-        }
-    }
-
     #[test]
     fn gguf_multi_quant_coexists() {
         let files = vec![
@@ -204,7 +195,7 @@ mod tests {
         ];
         let c = classify("a/m-GGUF", &files);
         let plan = build_plan(
-            &config(),
+            "/tmp/models",
             "{account}/{model}",
             "a",
             "m-GGUF",
@@ -231,7 +222,7 @@ mod tests {
         ];
         let c = classify("a/m-EXL3", &files);
         let plan = build_plan(
-            &config(),
+            "/tmp/models",
             "{account}/{model}",
             "a",
             "m-EXL3",
@@ -259,7 +250,7 @@ mod tests {
         let files = vec![f("2.92bpw/model.safetensors", 10), f("config.json", 1)];
         let c = classify("a/m", &files);
         let plan = build_plan(
-            &config(),
+            "/tmp/models",
             "{account}--{model}/{quant}",
             "a",
             "m",
@@ -275,6 +266,28 @@ mod tests {
     }
 
     #[test]
+    fn destination_uses_selected_base_dir() {
+        let files = vec![f("m-Q4_K_M.gguf", 10), f("config.json", 1)];
+        let c = classify("a/m-GGUF", &files);
+        // A non-default registered base dir is honored verbatim.
+        let plan = build_plan(
+            "/data/models",
+            "{account}/{model}",
+            "a",
+            "m-GGUF",
+            "main",
+            &c,
+            &[0],
+            &[],
+        );
+        assert_eq!(plan.dest_dirs, vec![PathBuf::from("/data/models/a/m-GGUF")]);
+        assert!(plan
+            .entries
+            .iter()
+            .all(|e| e.dest.starts_with("/data/models/a/m-GGUF")));
+    }
+
+    #[test]
     fn mtp_notice_in_plan() {
         let files = vec![
             f("m-Q4_K_M.gguf", 10),
@@ -283,7 +296,7 @@ mod tests {
         ];
         let c = classify("a/m-GGUF", &files);
         let plan = build_plan(
-            &config(),
+            "/tmp/models",
             "{account}/{model}",
             "a",
             "m-GGUF",
