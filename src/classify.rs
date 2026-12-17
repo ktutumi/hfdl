@@ -75,7 +75,8 @@ pub struct Classification {
     pub mtp: Vec<RepoFile>,
     /// DFlash draft model candidates (speculative-decoding sidecars).
     pub dflash: Vec<RepoFile>,
-    /// imatrix etc. - optional, default off.
+    /// imatrix etc. - optional, default off, except README/LICENSE
+    /// which start checked (see is_default_on_optional).
     pub other: Vec<RepoFile>,
     /// Anything unrecognized - optional, default off, shown individually.
     pub unclassified: Vec<RepoFile>,
@@ -268,14 +269,22 @@ fn is_multimodal_file(path: &str) -> bool {
         || b.contains("mmproj")
 }
 
+/// Optional files that start checked (default ON): the model card and
+/// license, which are small and worth keeping with the weights. They
+/// stay individually toggleable in the "その他" section.
+pub fn is_default_on_optional(path: &str) -> bool {
+    let b = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    matches!(b.as_str(), "readme" | "readme.md" | "readme.txt")
+        || b.starts_with("license")
+        || b.starts_with("licence")
+}
+
 fn is_other_file(path: &str) -> bool {
     let b = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     b.contains("imatrix")
         || b.ends_with(".gguf_file")
-        || matches!(
-            b.as_str(),
-            "readme.md" | "license" | "license.txt" | ".gitattributes"
-        )
+        || b == ".gitattributes"
+        || is_default_on_optional(path)
 }
 
 fn mlx_label(repo_id: &str) -> Option<String> {
@@ -558,6 +567,28 @@ mod tests {
         );
         assert_eq!(gguf_quant_tag("mmproj-F16.gguf").as_deref(), Some("F16"));
         assert_eq!(gguf_quant_tag("model.gguf"), None);
+    }
+
+    #[test]
+    fn readme_and_license_default_on() {
+        for p in [
+            "README.md",
+            "readme.md",
+            "LICENSE",
+            "LICENSE.txt",
+            "LICENSE.md",
+            "docs/LICENSE-MIT",
+        ] {
+            assert!(is_default_on_optional(p), "{p} should default ON");
+        }
+        for p in ["imatrix_unsloth.gguf_file", ".gitattributes", "mystery.xyz"] {
+            assert!(!is_default_on_optional(p), "{p} should default OFF");
+        }
+        // LICENSE.md lands in "other" (optional), not unclassified.
+        let files = vec![f("m-Q4_K_M.gguf", 100), f("LICENSE.md", 1)];
+        let c = classify("a/m-GGUF", &files);
+        assert_eq!(c.other.len(), 1);
+        assert!(c.unclassified.is_empty());
     }
 
     #[test]

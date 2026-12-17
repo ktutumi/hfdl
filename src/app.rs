@@ -1,4 +1,4 @@
-use crate::classify::{classify, Classification, RepoFile};
+use crate::classify::{classify, is_default_on_optional, Classification, RepoFile};
 use crate::config::{parse_repo_input, predicted_parallelism, Config};
 use crate::download::{run_download, DownloadEvent};
 use crate::hf_api::{fetch_tree, load_token, make_client};
@@ -695,7 +695,8 @@ fn build_rows(classification: &Classification) -> Vec<SelectRow> {
             label: file.path.clone(),
             detail: fmt_size(file.size),
             kind: RowKind::Optional(file.clone()),
-            checked: false,
+            // README / LICENSE start checked; still toggleable.
+            checked: is_default_on_optional(&file.path),
             section: "その他 (任意)",
         });
     }
@@ -704,7 +705,7 @@ fn build_rows(classification: &Classification) -> Vec<SelectRow> {
             label: file.path.clone(),
             detail: fmt_size(file.size),
             kind: RowKind::Optional(file.clone()),
-            checked: false,
+            checked: is_default_on_optional(&file.path),
             section: "未分類 (任意)",
         });
     }
@@ -741,4 +742,36 @@ pub async fn run<B: ratatui::backend::Backend>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str) -> RepoFile {
+        RepoFile {
+            path: path.to_string(),
+            size: 1,
+            sha256: None,
+        }
+    }
+
+    #[test]
+    fn readme_and_license_rows_start_checked() {
+        let classification = Classification {
+            other: vec![
+                file("README.md"),
+                file("LICENSE"),
+                file("imatrix_unsloth.gguf_file"),
+            ],
+            unclassified: vec![file("mystery.xyz")],
+            ..Default::default()
+        };
+        let rows = build_rows(&classification);
+        let checked = |label: &str| rows.iter().find(|r| r.label == label).unwrap().checked;
+        assert!(checked("README.md"));
+        assert!(checked("LICENSE"));
+        assert!(!checked("imatrix_unsloth.gguf_file"));
+        assert!(!checked("mystery.xyz"));
+    }
 }
