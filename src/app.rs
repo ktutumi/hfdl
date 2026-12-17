@@ -1,0 +1,668 @@
+use crate::classify::{classify, Classification, RepoFile};
+use crate::config::{parse_repo_input, predicted_parallelism, Config};
+use crate::download::{run_download, DownloadEvent};
+use crate::hf_api::{fetch_tree, load_token, make_client};
+use crate::plan::{build_plan, Plan};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyModifiers};
+use futures_util::StreamExt;
+use ratatui::Terminal;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Screen {
+    Input,
+    Select,
+    Confirm,
+    Download,
+    Settings,
+}
+
+pub enum AppEvent {
+    Fetched(Result<(String, String, Classification), String>),
+    Download(DownloadEvent),
+}
+
+#[derive(Debug, Clone)]
+pub enum RowKind {
+    Group(usize),
+    Optional(RepoFile),
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectRow {
+    pub label: String,
+    pub detail: String,
+    pub kind: RowKind,
+    pub checked: bool,
+    pub section: &'static str,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FileProgress {
+    pub downloaded: u64,
+    pub total: u64,
+    pub status: String,
+    pub done: bool,
+    pub skipped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownloadState {
+    Running,
+    Finished {
+        downloaded_files: usize,
+        skipped_files: usize,
+    },
+    Failed(String),
+    Cancelled,
+}
+
+pub struct App {
+    pub config: Config,
+    pub screen: Screen,
+    pub should_quit: bool,
+    pub status: String,
+
+    // Input screen
+    pub repo_input: String,
+    pub input_focus: usize, // 0 = repo, 1 = pattern
+    pub pattern_index: usize,
+    pub loading: bool,
+
+    // Selection
+    pub account: String,
+    pub model: String,
+    pub classification: Option<Classification>,
+    pub rows: Vec<SelectRow>,
+    pub row_index: usize,
+
+    // Confirm / download
+    pub plan: Option<Plan>,
+    pub progress: Vec<FileProgress>,
+    pub download_state: Option<DownloadState>,
+    pub download_started: Option<Instant>,
+    pub bytes_at_start: u64,
+    pub log: Vec<String>,
+    cancel: Arc<AtomicBool>,
+
+    // Settings
+    pub settings_focus: usize,
+    pub new_pattern: String,
+    pub delete_pattern_index: usize,
+    settings_return: Screen,
+
+    tx: mpsc::UnboundedSender<AppEvent>,
+    rx: mpsc::UnboundedReceiver<AppEvent>,
+}
+
+pub fn fmt_size(bytes: u64) -> String {
+    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = bytes as f64;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.2} {}", UNITS[unit])
+    }
+}
+
+impl App {
+    pub fn new(config: Config) -> App {
+        let pattern_index = config
+            .patterns
+            .iter()
+            .position(|p| p == &config.default_pattern)
+            .unwrap_or(0);
+        let (tx, rx) = mpsc::unbounded_channel();
+        App {
+            config,
+            screen: Screen::Input,
+            should_quit: false,
+            status: String::new(),
+            repo_input: String::new(),
+            input_focus: 0,
+            pattern_index,
+            loading: false,
+            account: String::new(),
+            model: String::new(),
+            classification: None,
+            rows: Vec::new(),
+            row_index: 0,
+            plan: None,
+            progress: Vec::new(),
+            download_state: None,
+            download_started: None,
+            bytes_at_start: 0,
+            log: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            settings_focus: 0,
+            new_pattern: String::new(),
+            delete_pattern_index: 0,
+            settings_return: Screen::Input,
+            tx,
+            rx,
+        }
+    }
+
+    pub fn current_pattern(&self) -> String {
+        self.config
+            .patterns
+            .get(self.pattern_index)
+            .cloned()
+            .unwrap_or_else(|| "{account}/{model}".to_string())
+    }
+
+    pub fn selected_groups(&self) -> Vec<usize> {
+        self.rows
+            .iter()
+            .filter(|r| r.checked)
+            .filter_map(|r| match &r.kind {
+                RowKind::Group(i) => Some(*i),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn selected_optional(&self) -> Vec<RepoFile> {
+        self.rows
+            .iter()
+            .filter(|r| r.checked)
+            .filter_map(|r| match &r.kind {
+                RowKind::Optional(f) => Some(f.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Preview plan for the selection screen (auto-added files, notices).
+    pub fn preview_plan(&self) -> Option<Plan> {
+        let classification = self.classification.as_ref()?;
+        let groups = self.selected_groups();
+        if groups.is_empty() {
+            return None;
+        }
+        Some(build_plan(
+            &self.config,
+            &self.current_pattern(),
+            &self.account,
+            &self.model,
+            "main",
+            classification,
+            &groups,
+            &self.selected_optional(),
+        ))
+    }
+
+    fn start_fetch(&mut self) {
+        if self.loading {
+            return;
+        }
+        let (account, model) = match parse_repo_input(&self.repo_input) {
+            Ok(v) => v,
+            Err(e) => {
+                self.status = e;
+                return;
+            }
+        };
+        self.loading = true;
+        self.status = format!("{account}/{model} のファイル一覧を取得中...");
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let repo = format!("{account}/{model}");
+            let result = async {
+                let client = make_client()?;
+                let token = load_token();
+                let files = fetch_tree(&client, &repo, "main", token.as_deref()).await?;
+                if files.is_empty() {
+                    return Err("ファイルが見つかりませんでした".to_string());
+                }
+                Ok((account, model, classify(&repo, &files)))
+            }
+            .await;
+            let _ = tx.send(AppEvent::Fetched(result));
+        });
+    }
+
+    fn on_fetched(&mut self, result: Result<(String, String, Classification), String>) {
+        self.loading = false;
+        match result {
+            Ok((account, model, classification)) => {
+                self.account = account;
+                self.model = model;
+                self.rows = build_rows(&classification);
+                self.row_index = 0;
+                self.classification = Some(classification);
+                self.status = String::new();
+                self.screen = Screen::Select;
+            }
+            Err(e) => {
+                self.status = e;
+            }
+        }
+    }
+
+    fn start_download(&mut self) {
+        let Some(plan) = self.plan.clone() else {
+            return;
+        };
+        self.progress = plan
+            .entries
+            .iter()
+            .map(|e| FileProgress {
+                downloaded: 0,
+                total: e.source.size,
+                status: "待機中".to_string(),
+                ..Default::default()
+            })
+            .collect();
+        self.download_state = Some(DownloadState::Running);
+        self.download_started = Some(Instant::now());
+        self.bytes_at_start = 0;
+        self.log.clear();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.screen = Screen::Download;
+
+        let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<DownloadEvent>();
+        let app_tx = self.tx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = dl_rx.recv().await {
+                if app_tx.send(AppEvent::Download(ev)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let repo = format!("{}/{}", self.account, self.model);
+        let memory = self.config.memory.clone();
+        let verify = self.config.verify_hash;
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            match make_client() {
+                Ok(client) => {
+                    run_download(
+                        client,
+                        repo,
+                        "main".to_string(),
+                        plan.entries,
+                        memory,
+                        verify,
+                        load_token(),
+                        dl_tx.clone(),
+                        cancel,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    let _ = dl_tx.send(DownloadEvent::Failed(e));
+                }
+            }
+        });
+    }
+
+    fn on_download_event(&mut self, ev: DownloadEvent) {
+        match ev {
+            DownloadEvent::FileProgress {
+                index,
+                downloaded,
+                total,
+                status,
+            } => {
+                if let Some(p) = self.progress.get_mut(index) {
+                    if self.bytes_at_start == 0 && downloaded > 0 && p.downloaded == 0 {
+                        // First progress may include resumed bytes; speed is
+                        // computed from growth after this snapshot in ui.
+                    }
+                    p.downloaded = downloaded;
+                    p.total = total;
+                    if !p.done {
+                        p.status = status;
+                    }
+                }
+            }
+            DownloadEvent::FileDone { index, skipped } => {
+                if let Some(p) = self.progress.get_mut(index) {
+                    p.done = true;
+                    p.skipped = skipped;
+                    p.downloaded = p.total;
+                    p.status = if skipped {
+                        "スキップ".into()
+                    } else {
+                        "完了".into()
+                    };
+                }
+            }
+            DownloadEvent::Log(msg) => {
+                self.log.push(msg);
+                if self.log.len() > 6 {
+                    self.log.remove(0);
+                }
+            }
+            DownloadEvent::Finished {
+                downloaded_files,
+                skipped_files,
+            } => {
+                self.download_state = Some(DownloadState::Finished {
+                    downloaded_files,
+                    skipped_files,
+                });
+            }
+            DownloadEvent::Failed(msg) => {
+                if msg.contains("キャンセル") {
+                    self.download_state = Some(DownloadState::Cancelled);
+                } else {
+                    self.download_state = Some(DownloadState::Failed(msg));
+                }
+            }
+            DownloadEvent::Cancelled => {
+                self.download_state = Some(DownloadState::Cancelled);
+            }
+        }
+    }
+
+    pub fn total_downloaded(&self) -> u64 {
+        self.progress.iter().map(|p| p.downloaded).sum()
+    }
+    pub fn total_size(&self) -> u64 {
+        self.progress.iter().map(|p| p.total).sum()
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.should_quit = true;
+            return;
+        }
+        match self.screen {
+            Screen::Input => self.key_input(key),
+            Screen::Select => self.key_select(key),
+            Screen::Confirm => self.key_confirm(key),
+            Screen::Download => self.key_download(key),
+            Screen::Settings => self.key_settings(key),
+        }
+    }
+
+    fn key_input(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.should_quit = true,
+            KeyCode::F(2) => {
+                self.settings_return = Screen::Input;
+                self.screen = Screen::Settings;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.input_focus = 1 - self.input_focus;
+            }
+            KeyCode::Enter => self.start_fetch(),
+            KeyCode::Left if self.input_focus == 1 => {
+                let n = self.config.patterns.len().max(1);
+                self.pattern_index = (self.pattern_index + n - 1) % n;
+            }
+            KeyCode::Right if self.input_focus == 1 => {
+                let n = self.config.patterns.len().max(1);
+                self.pattern_index = (self.pattern_index + 1) % n;
+            }
+            KeyCode::Backspace if self.input_focus == 0 => {
+                self.repo_input.pop();
+            }
+            KeyCode::Char(c) if self.input_focus == 0 => {
+                if !key.modifiers.contains(KeyModifiers::CONTROL) {
+                    self.repo_input.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn key_select(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.screen = Screen::Input,
+            KeyCode::Up => self.row_index = self.row_index.saturating_sub(1),
+            KeyCode::Down => {
+                if self.row_index + 1 < self.rows.len() {
+                    self.row_index += 1;
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(row) = self.rows.get_mut(self.row_index) {
+                    row.checked = !row.checked;
+                }
+            }
+            KeyCode::Char('a') => {
+                for row in &mut self.rows {
+                    if matches!(row.kind, RowKind::Group(_)) {
+                        row.checked = true;
+                    }
+                }
+            }
+            KeyCode::Char('n') => {
+                for row in &mut self.rows {
+                    row.checked = false;
+                }
+            }
+            KeyCode::Enter => {
+                if self.selected_groups().is_empty() {
+                    self.status = "量子化を1つ以上選択してください".to_string();
+                } else {
+                    self.plan = self.preview_plan();
+                    self.status = String::new();
+                    self.screen = Screen::Confirm;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn key_confirm(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.screen = Screen::Select,
+            KeyCode::Enter => self.start_download(),
+            _ => {}
+        }
+    }
+
+    fn key_download(&mut self, key: KeyEvent) {
+        let running = matches!(self.download_state, Some(DownloadState::Running));
+        match key.code {
+            KeyCode::Char('c') | KeyCode::Esc if running => {
+                self.cancel.store(true, Ordering::Relaxed);
+                self.log
+                    .push("キャンセル中... (.part は保持され、再開できます)".to_string());
+            }
+            KeyCode::Char('r') if !running => {
+                // Resume: rebuild the plan and run again; .part files resume.
+                self.plan = self.preview_plan();
+                self.start_download();
+            }
+            KeyCode::Enter | KeyCode::Esc if !running => {
+                self.screen = Screen::Input;
+                self.download_state = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn key_settings(&mut self, key: KeyEvent) {
+        // Rows: 0 base_dir, 1 default pattern, 2 new pattern,
+        //       3 delete pattern, 4 memory enabled, 5 limit MB, 6 verify hash
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            match self.config.save_to(&Config::default_path()) {
+                Ok(()) => self.status = "設定を保存しました".to_string(),
+                Err(e) => self.status = e,
+            }
+            // Keep the input screen pattern in sync with the default.
+            self.pattern_index = self
+                .config
+                .patterns
+                .iter()
+                .position(|p| p == &self.config.default_pattern)
+                .unwrap_or(0);
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.screen = self.settings_return;
+                self.status = String::new();
+            }
+            KeyCode::Up => self.settings_focus = self.settings_focus.saturating_sub(1),
+            KeyCode::Down | KeyCode::Tab => {
+                self.settings_focus = (self.settings_focus + 1).min(6);
+            }
+            KeyCode::BackTab => self.settings_focus = self.settings_focus.saturating_sub(1),
+            KeyCode::Left | KeyCode::Right => {
+                let dir: i32 = if key.code == KeyCode::Right { 1 } else { -1 };
+                match self.settings_focus {
+                    1 => {
+                        let n = self.config.patterns.len().max(1) as i32;
+                        let cur = self
+                            .config
+                            .patterns
+                            .iter()
+                            .position(|p| p == &self.config.default_pattern)
+                            .unwrap_or(0) as i32;
+                        let next = ((cur + dir) % n + n) % n;
+                        self.config.default_pattern = self.config.patterns[next as usize].clone();
+                    }
+                    3 => {
+                        let n = self.config.patterns.len().max(1) as i32;
+                        let next = ((self.delete_pattern_index as i32 + dir) % n + n) % n;
+                        self.delete_pattern_index = next as usize;
+                    }
+                    _ => {}
+                }
+            }
+            KeyCode::Char(' ') => match self.settings_focus {
+                4 => self.config.memory.limit_enabled = !self.config.memory.limit_enabled,
+                6 => self.config.verify_hash = !self.config.verify_hash,
+                _ => {}
+            },
+            KeyCode::Enter => {
+                if self.settings_focus == 2 {
+                    let p = self.new_pattern.trim().to_string();
+                    if !p.is_empty() && !self.config.patterns.contains(&p) {
+                        self.config.patterns.push(p);
+                        self.new_pattern.clear();
+                        self.status = "パターンを追加しました (Ctrl+Sで保存)".to_string();
+                    }
+                }
+            }
+            KeyCode::Delete | KeyCode::Char('d') if self.settings_focus == 3 => {
+                if self.config.patterns.len() > 1 {
+                    let removed = self.config.patterns.remove(self.delete_pattern_index);
+                    if self.config.default_pattern == removed {
+                        self.config.default_pattern = self.config.patterns[0].clone();
+                    }
+                    self.delete_pattern_index = self
+                        .delete_pattern_index
+                        .min(self.config.patterns.len() - 1);
+                    self.status = format!("パターン {removed} を削除しました (Ctrl+Sで保存)");
+                }
+            }
+            KeyCode::Backspace => match self.settings_focus {
+                0 => {
+                    self.config.base_dir.pop();
+                }
+                2 => {
+                    self.new_pattern.pop();
+                }
+                5 => {
+                    self.config.memory.limit_mb /= 10;
+                }
+                _ => {}
+            },
+            KeyCode::Char(c) => match self.settings_focus {
+                0 => self.config.base_dir.push(c),
+                2 => self.new_pattern.push(c),
+                5 => {
+                    if let Some(d) = c.to_digit(10) {
+                        self.config.memory.limit_mb =
+                            (self.config.memory.limit_mb * 10 + d as u64).min(1_000_000);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    pub fn predicted(&self) -> (usize, usize, usize) {
+        predicted_parallelism(
+            self.config.memory.limit_enabled,
+            self.config.memory.limit_mb,
+        )
+    }
+}
+
+fn build_rows(classification: &Classification) -> Vec<SelectRow> {
+    let mut rows = Vec::new();
+    for (i, group) in classification.groups.iter().enumerate() {
+        rows.push(SelectRow {
+            label: format!("{} [{}]", group.label, group.kind.label()),
+            detail: format!(
+                "{} ファイル / {}",
+                group.files.len(),
+                fmt_size(group.total_size())
+            ),
+            kind: RowKind::Group(i),
+            // Preselect when there is a single group (official repo).
+            checked: classification.groups.len() == 1,
+            section: "量子化",
+        });
+    }
+    for file in &classification.other {
+        rows.push(SelectRow {
+            label: file.path.clone(),
+            detail: fmt_size(file.size),
+            kind: RowKind::Optional(file.clone()),
+            checked: false,
+            section: "その他 (任意)",
+        });
+    }
+    for file in &classification.unclassified {
+        rows.push(SelectRow {
+            label: file.path.clone(),
+            detail: fmt_size(file.size),
+            kind: RowKind::Optional(file.clone()),
+            checked: false,
+            section: "未分類 (任意)",
+        });
+    }
+    rows
+}
+
+pub async fn run<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    config: Config,
+) -> anyhow::Result<()> {
+    let mut app = App::new(config);
+    let mut events = EventStream::new();
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    loop {
+        terminal.draw(|frame| crate::ui::draw(frame, &app))?;
+        if app.should_quit {
+            break;
+        }
+        tokio::select! {
+            maybe_event = events.next() => {
+                if let Some(Ok(Event::Key(key))) = maybe_event {
+                    if key.kind != crossterm::event::KeyEventKind::Release {
+                        app.handle_key(key);
+                    }
+                }
+            }
+            Some(ev) = app.rx.recv() => {
+                match ev {
+                    AppEvent::Fetched(r) => app.on_fetched(r),
+                    AppEvent::Download(d) => app.on_download_event(d),
+                }
+            }
+            _ = tick.tick() => {}
+        }
+    }
+    Ok(())
+}
