@@ -53,7 +53,9 @@ pub struct FileProgress {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DownloadState {
-    Running,
+    Running {
+        started: Instant,
+    },
     Finished {
         downloaded_files: usize,
         skipped_files: usize,
@@ -135,7 +137,6 @@ pub struct App {
     pub plan: Option<Plan>,
     pub progress: Vec<FileProgress>,
     pub download_state: Option<DownloadState>,
-    pub download_started: Option<Instant>,
     pub bytes_at_start: u64,
     pub log: Vec<String>,
     cancel: Arc<AtomicBool>,
@@ -207,7 +208,6 @@ impl App {
             plan: None,
             progress: Vec::new(),
             download_state: None,
-            download_started: None,
             bytes_at_start: 0,
             log: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -347,8 +347,9 @@ impl App {
                 ..Default::default()
             })
             .collect();
-        self.download_state = Some(DownloadState::Running);
-        self.download_started = Some(Instant::now());
+        self.download_state = Some(DownloadState::Running {
+            started: Instant::now(),
+        });
         self.bytes_at_start = 0;
         self.log.clear();
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -637,7 +638,7 @@ impl App {
     }
 
     fn key_download(&mut self, key: KeyEvent) {
-        let running = matches!(self.download_state, Some(DownloadState::Running));
+        let running = matches!(self.download_state, Some(DownloadState::Running { .. }));
         match key.code {
             KeyCode::Char('c') | KeyCode::Esc if running => {
                 self.cancel.store(true, Ordering::Relaxed);
@@ -967,11 +968,42 @@ mod tests {
     }
 
     #[test]
+    fn tui_live_speed_stops_when_download_ends() {
+        for event in [
+            DownloadEvent::Finished {
+                downloaded_files: 1,
+                skipped_files: 0,
+            },
+            DownloadEvent::Cancelled,
+            DownloadEvent::Failed("error".into()),
+        ] {
+            let mut app = populated_app();
+            press(&mut app, KeyCode::Enter);
+            app.screen = Screen::Download;
+            app.download_state = Some(DownloadState::Running {
+                started: Instant::now() - std::time::Duration::from_secs(1),
+            });
+            app.progress = vec![FileProgress {
+                downloaded: 10,
+                total: 10,
+                ..Default::default()
+            }];
+            assert!(render(&mut app).contains("B/s"));
+            app.on_download_event(event);
+            let screen = render(&mut app);
+            assert!(!screen.contains("B/s"));
+            assert!(screen.contains("ETA --:--"));
+        }
+    }
+
+    #[test]
     fn tui_active_transfer_appears_before_waiting_files() {
         let mut app = populated_app();
         press(&mut app, KeyCode::Enter);
         app.screen = Screen::Download;
-        app.download_state = Some(DownloadState::Running);
+        app.download_state = Some(DownloadState::Running {
+            started: Instant::now(),
+        });
         app.progress = vec![
             FileProgress {
                 total: 10,
@@ -999,7 +1031,9 @@ mod tests {
         let mut app = populated_app();
         press(&mut app, KeyCode::Enter);
         app.screen = Screen::Download;
-        app.download_state = Some(DownloadState::Running);
+        app.download_state = Some(DownloadState::Running {
+            started: Instant::now(),
+        });
         app.progress = vec![FileProgress::default(); 31];
         app.progress[30].status = "ダウンロード中".into();
         let first = render(&mut app);

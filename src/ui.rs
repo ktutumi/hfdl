@@ -480,9 +480,9 @@ fn draw_download(frame: &mut Frame, app: &mut App) {
     } else {
         0.0
     };
-    let (speed, eta) = match app.download_started {
-        Some(start) => {
-            let elapsed = start.elapsed().as_secs_f64();
+    let (speed, eta) = match &app.download_state {
+        Some(DownloadState::Running { started }) => {
+            let elapsed = started.elapsed().as_secs_f64();
             if elapsed > 0.5 && downloaded > 0 {
                 let speed = downloaded as f64 / elapsed;
                 let eta = if speed > 0.0 && total > downloaded {
@@ -499,7 +499,7 @@ fn draw_download(frame: &mut Frame, app: &mut App) {
                 ("-".to_string(), "--:--".to_string())
             }
         }
-        None => ("-".to_string(), "--:--".to_string()),
+        _ => ("-".to_string(), "--:--".to_string()),
     };
     let gauge = Gauge::default()
         .block(Block::default().borders(Borders::ALL).title(format!(
@@ -573,7 +573,7 @@ fn draw_download(frame: &mut Frame, app: &mut App) {
 
     let mut lines: Vec<Line> = Vec::new();
     match &app.download_state {
-        Some(DownloadState::Running) => lines.push(Line::raw("ダウンロード中...")),
+        Some(DownloadState::Running { .. }) => lines.push(Line::raw("ダウンロード中...")),
         Some(DownloadState::Finished {
             downloaded_files,
             skipped_files,
@@ -618,7 +618,7 @@ fn draw_download(frame: &mut Frame, app: &mut App) {
     );
 
     let help = match &app.download_state {
-        Some(DownloadState::Running) => "c / Esc キャンセル (.part保持)  Ctrl+C 終了  ↑↓ 行移動  PgUp/PgDn ページ  Home/End 先頭・末尾",
+        Some(DownloadState::Running { .. }) => "c / Esc キャンセル (.part保持)  Ctrl+C 終了  ↑↓ 行移動  PgUp/PgDn ページ  Home/End 先頭・末尾",
         _ => "r 再開・再実行  Enter・Esc 入力画面へ  Ctrl+C 終了  ↑↓ 行移動  PgUp/PgDn ページ  Home/End 先頭・末尾",
     };
     footer(frame, areas[2], app, help);
